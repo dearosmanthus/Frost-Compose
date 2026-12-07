@@ -76,6 +76,9 @@ public:
     PipeServer& operator=(const PipeServer&) = delete;
 
     void register_method(const std::string& name, MethodHandler handler);
+    bool register_mod_method(const std::string& mod_id, const std::string& method_name, MethodHandler handler);
+    bool unregister_mod_method(const std::string& mod_id, const std::string& method_name);
+    size_t unregister_all_mod_methods(const std::string& mod_id);
 
     bool start(const std::wstring& pipe_name = kDefaultPipeName);
     void stop();

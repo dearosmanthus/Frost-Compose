@@ -69,3 +69,6 @@
 | `asset_restore` | `{}` | 还原全部资产覆写 |
 | `asset_list_superbundles` / `asset_list_mounted_superbundles` / `asset_mount_superbundle` / `asset_load_bundle` | `{ filter? }` / `{ name }` / `{ bundle, allow_level_bundle? }` | SuperBundle / Bundle 只读状态查询与按需装载 |
 | `asset_rule_add` / `asset_rule_list` / `asset_rule_clear` / `asset_apply_rules` | `{ kind, match?, view?, target, index?, allow_cross_type?, apply_now? }` | 动态管理并应用 `asset_rules` |
+| `list_settings` | `{ filter? }` | 列举 `g_SettingsManager` 中全部活跃 `SystemSettings` 实时实例与字段数（v0.2） |
+| `inspect_settings` | `{ name }` | 通过 `TypeInfo` 反射只读导出指定 `SystemSettings` 实时字段值（v0.2） |
+| `mod:<mod_id>.<method>` | 任意 JSON 对象 | 路由至模组通过 `FcHostApi::register_ipc_handler` 注册的私有处理器（v0.2） |

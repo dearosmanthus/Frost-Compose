@@ -7,6 +7,15 @@
 
 namespace fc::conflict {
 
+constexpr int kRequiredManifestSchemaVersion = 3;
+
+enum class NetworkTier : uint32_t {
+    VerifiedVisual = 0,
+    ServerOnly     = 1,
+    GameplayShared = 2,
+    OpaqueCode     = 3
+};
+
 enum class AccessMode : uint32_t {
     Observe = 0,
     Layer   = 1,
@@ -20,7 +29,9 @@ enum class LifecycleState : uint32_t {
     Partial         = 2,
     Yielded         = 3,
     ConflictBlocked = 4,
-    Failed          = 5
+    Failed          = 5,
+    OutdatedMod     = 6,
+    AuditBlocked    = 7
 };
 
 enum class Severity : uint32_t {
@@ -39,7 +50,15 @@ struct CapabilityClaim {
 struct AssetEntry {
     std::string path;
     std::string kind = "overlay";
+    std::string domain;
     std::string target;
+};
+
+struct NetworkManifest {
+    bool        present = false;
+    std::string side;
+    std::string scope;
+    bool        sync_config = false;
 };
 
 struct ModConstraint {
@@ -63,10 +82,12 @@ struct ModManifest {
     std::string                  name;
     std::string                  version = "1.0.0";
     std::string                  runtime_dll;
+    std::string                  config_file;
     std::string                  load_stage = "runtime";
     int32_t                      priority = 0;
     bool                         enabled_by_default = false;
     bool                         enabled = false;
+    NetworkManifest              network;
     std::vector<std::string>     rules;
     std::vector<AssetEntry>      assets;
     std::vector<CapabilityClaim> capabilities;
@@ -78,10 +99,15 @@ struct ModManifest {
 
 struct ResolvedModState {
     std::string              id;
+    std::string              version;
     std::string              load_stage = "runtime";
     int32_t                  priority = 0;
     int32_t                  load_order = -1;
     LifecycleState           state = LifecycleState::Disabled;
+    NetworkTier              network_tier = NetworkTier::GameplayShared;
+    std::string              package_sha256;
+    bool                     has_gameplay_config = false;
+    std::string              gameplay_config_sha256;
     std::string              yielded_to;
     std::string              reason;
     std::vector<std::string> claimed_resources;
@@ -113,10 +139,12 @@ struct ResolutionResult {
 std::string to_lower_ascii(std::string_view s);
 AccessMode  parse_access_mode(std::string_view mode);
 const char* access_mode_to_string(AccessMode mode) noexcept;
+const char* network_tier_to_string(NetworkTier tier) noexcept;
 const char* lifecycle_state_to_string(LifecycleState state) noexcept;
 const char* severity_to_string(Severity sev) noexcept;
 
 std::string normalize_resource_key(std::string_view raw);
+std::string build_asset_resource_key(std::string_view domain, std::string_view target);
 int         compare_semver(std::string_view a, std::string_view b);
 bool        matches_version_range(std::string_view actual_version, std::string_view constraint);
 

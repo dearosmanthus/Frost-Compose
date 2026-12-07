@@ -198,13 +198,14 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
 
         File.WriteAllText(Path.Combine(tmpMods, "mod-offline-host", "mod.json"), """
         {
-          "schema_version": 2,
+          "schema_version": 3,
           "id": "mod-offline-host",
           "name": "Offline Host",
           "version": "1.0.0",
           "runtime_dll": "fc_mod_offline_host.dll",
           "load_stage": "early",
           "enabled_by_default": true,
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [
             { "name": "bf1.offline_host", "mode": "replace" }
           ],
@@ -221,13 +222,14 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "mod-relaunch-host", "mod.json"), """
         {
-          "schema_version": 2,
+          "schema_version": 3,
           "id": "mod-relaunch-host",
           "name": "Relaunch Host",
           "version": "1.0.0",
           "runtime_dll": "fc_mod_relaunch_host.dll",
           "load_stage": "early",
           "enabled_by_default": false,
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [
             { "name": "bf1.offline_host", "mode": "replace" }
           ]
@@ -235,12 +237,14 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "sample-schema-mod", "mod.json"), """
         {
+          "schema_version": 3,
           "id": "sample-schema-mod",
           "name": "Sample Schema",
           "version": "1.0.0",
           "runtime_dll": "sample.dll",
           "load_stage": "runtime",
           "enabled_by_default": false,
+          "network": { "side": "client_only", "scope": "client_tool", "sync_config": false },
           "config_file": "config.json",
           "config_schema": [
             {
@@ -288,7 +292,7 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
 
     using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
     var vectors = doc.RootElement.GetProperty("vectors");
-    Assert(vectors.GetArrayLength() == 10, $"Expected 10 shared vectors, got {vectors.GetArrayLength()}");
+    Assert(vectors.GetArrayLength() == 14, $"Expected 14 shared vectors, got {vectors.GetArrayLength()}");
 
     var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
@@ -329,9 +333,23 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
                     ModLifecycleState.Partial => "partial",
                     ModLifecycleState.Yielded => "yielded",
                     ModLifecycleState.ConflictBlocked => "conflict_blocked",
+                    ModLifecycleState.OutdatedMod => "outdated_mod",
+                    ModLifecycleState.AuditBlocked => "audit_blocked",
                     _ => "failed"
                 };
                 Assert(actualSt == stEl.GetString(), $"[{name}] state mismatch for {m.Id}: got {actualSt}, expected {stEl.GetString()}");
+            }
+        }
+
+        if (exp.TryGetProperty("network_tiers", out var expTiers))
+        {
+            foreach (var m in res.Mods)
+            {
+                if (expTiers.TryGetProperty(m.Id, out var tierEl))
+                {
+                    string actualTier = ModAuditService.NetworkTierToString(m.NetworkTier);
+                    Assert(actualTier == tierEl.GetString(), $"[{name}] network_tier mismatch for {m.Id}: got {actualTier}, expected {tierEl.GetString()}");
+                }
             }
         }
 
@@ -410,11 +428,12 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 2,
+                  "schema_version": 3,
                   "id": "rule-mod-a",
                   "name": "Rule Mod A",
                   "version": "1.0.0",
                   "enabled_by_default": true,
+                  "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
                 }
                 """);
@@ -441,11 +460,12 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 2,
+                  "schema_version": 3,
                   "id": "rule-mod-b",
                   "name": "Rule Mod B",
                   "version": "1.0.0",
                   "enabled_by_default": true,
+                  "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
                 }
                 """);
@@ -835,6 +855,66 @@ await RunTestAsync("WheelScrollRouter_StrictAncestorOnly_NoSiblingCrossScroll", 
     sta.Join();
     if (staEx is not null) throw staEx;
     return Task.CompletedTask;
+});
+
+await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", async () =>
+{
+    string tmpDir = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(tmpDir, "assets"));
+        Directory.CreateDirectory(Path.Combine(tmpDir, "runtime"));
+
+        const string manifestJson = """{"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}}""";
+        File.WriteAllText(Path.Combine(tmpDir, "mod.json"), manifestJson, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"white"}""", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "ignored pdb symbols", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F1"}""", new UTF8Encoding(false));
+
+        var manifest = JsonSerializer.Deserialize<ModManifestDto>(manifestJson)!;
+        var fp1 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
+        Assert(fp1.Ok && fp1.PackageSha256Hex.Length == 64, "fp1 valid");
+        Assert(fp1.HashedFileCount == 2, $"expected 2 hashed files, got {fp1.HashedFileCount}");
+        Assert(!fp1.HasGameplayConfig, "personal config must not be hashed when sync_config=false");
+
+        // Changing personal config.json & debug.pdb must NOT change PackageHash
+        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F9"}""", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "changed pdb bytes", new UTF8Encoding(false));
+        var fp2 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
+        Assert(fp2.PackageSha256Hex == fp1.PackageSha256Hex, "PackageHash must be immune to personal config & pdb");
+
+        // Changing 1 payload file MUST change PackageHash
+        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"black"}""", new UTF8Encoding(false));
+        var fp3 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
+        Assert(fp3.PackageSha256Hex != fp1.PackageSha256Hex, "PackageHash must detect 1-byte payload change");
+
+        // Enabling sync_config=true hashes config.json into GameplayConfigSha256Hex
+        manifest.Network!.SyncConfig = true;
+        var fp4 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
+        Assert(fp4.HasGameplayConfig && fp4.GameplayConfigSha256Hex.Length == 64, "GameplayConfigSha256Hex must populate");
+
+        // Verify InvokeModIpcAsync routes to "mod:<mod_id>.<method>"
+        string capturedMethod = "";
+        var ctx = new ModConfigContext
+        {
+            ModId = "Demo-Mod",
+            ModName = "Demo",
+            ModDirectory = tmpDir,
+            GameDirectory = tmpDir,
+            RepoRoot = tmpDir,
+            SendIpcAsync = (m, _) =>
+            {
+                capturedMethod = m;
+                return Task.FromResult((true, """{"ok":true}""", ""));
+            }
+        };
+        var ipcRes = await ctx.InvokeModIpcAsync("host_status");
+        Assert(ipcRes.Ok && capturedMethod == "mod:demo-mod.host_status", $"unexpected routed method: {capturedMethod}");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+    }
 });
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

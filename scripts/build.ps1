@@ -94,6 +94,7 @@ $CoreSources = @(
     "runtime\core\hook_hub.cpp",
     "runtime\core\vtable_hook.cpp",
     "runtime\core\ipc_server.cpp",
+    "runtime\core\mod_audit.cpp",
     "runtime\core\conflict_solver.cpp",
     "runtime\core\inline_hook.cpp",
     "runtime\core\resource_registry.cpp"
@@ -107,9 +108,10 @@ foreach ($src in $CoreSources) {
     $CoreObjs += $fullObj
 }
 
-Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, World, Factory, Assets & Camera layers)..."
+Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets & Camera layers)..."
 $Bf1Sources = @(
     "runtime\bf1\typeinfo\typeinfo_scanner.cpp",
+    "runtime\bf1\settings\settings_service.cpp",
     "runtime\bf1\world\world_service.cpp",
     "runtime\bf1\factory\world_composer.cpp",
     "runtime\bf1\assets\asset_composer.cpp",
@@ -148,7 +150,8 @@ Write-Host "[5/6] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
 $LauncherExe = Join-Path $BuildDir "fc_launcher.exe"
 $ConflictSolverObj = Join-Path $ObjDir "runtime_core_conflict_solver.cpp.o"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj) + $StaticLinkFlags + @("-lbcrypt", "-o", $LauncherExe))
+$ModAuditObj = Join-Path $ObjDir "runtime_core_mod_audit.cpp.o"
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj) + $StaticLinkFlags + @("-lbcrypt", "-o", $LauncherExe))
 
 Write-Host "[6/6] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"

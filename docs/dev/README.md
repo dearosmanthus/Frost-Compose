@@ -1,6 +1,6 @@
 # Frost Compose 模组开发套件与文档中心（`docs/dev/`）
 
-> **适用版本**：Frost Compose（Battlefield 1 / Windows x64 / Frostbite 3）· C11 ABI v2 + Manifest v2 + `.NET 10` WPF  
+> **适用版本**：Frost Compose v0.2（Battlefield 1 / Windows x64 / Frostbite 3）· C11 ABI v3 + Manifest v3 + `.NET 10` WPF  
 > **配套 API 目录**：[`docs/dev/api/`](./api/)
 
 本目录面向 **Frost Compose 外部模组开发者**，集中存放独立的模组开发技术文档与可分发配套 API（C/C++ 头文件与 `.NET 10` UI 契约项目），无需耦合 Frost Compose 内部源码或修改游戏原始文件即可构建完整模组包（`.fcmod` 或 `mods/<mod-id>/`）。
@@ -12,14 +12,14 @@
 ```text
 docs/dev/
 ├── README.md                                  # 本总览与快速起步清单
-├── manifest-v2.md                             # mod.json v2 清单格式与四合一冲突仲裁契约
-├── native-c-abi.md                            # 原生 C11 ABI（fc_sdk.h v2）开发与 Hook 手册
+├── manifest-v2.md                             # mod.json v3 清单格式、客观载荷审计与冲突仲裁契约
+├── native-c-abi.md                            # 原生 C11 ABI（fc_sdk.h v3）开发与 Hook 手册
 ├── declarative-rules.md                       # 零代码声明式规则（rules/*.json）与资产覆写规范
 ├── ui-plugins.md                              # Tier-1 config_schema 与 Tier-2 WPF UI 插件（含深浅主题与滚轮规范）
 ├── ipc-reference.md                           # Named Pipe (\\.\pipe\FrostCompose) JSON-RPC 2.0 参考
 └── api/                                       # 配套开发 API（可直接复制到独立模组仓库使用）
     ├── native/
-    │   └── fc_sdk.h                           # 与 runtime/sdk/fc_sdk.h 同步的纯 C11 ABI v2 头文件
+    │   └── fc_sdk.h                           # 与 runtime/sdk/fc_sdk.h 同步的纯 C11 ABI v3 头文件
     └── dotnet/
         └── FrostCompose.ModUI.Contracts/      # Tier-2 自定义配置界面 .NET 10 WPF 契约项目
             ├── FrostCompose.ModUI.Contracts.csproj

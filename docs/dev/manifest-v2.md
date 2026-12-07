@@ -1,4 +1,4 @@
-# `mod.json` v2 清单与冲突仲裁开发规范
+# `mod.json` v3 清单、客观载荷审计与冲突仲裁规范
 
 > 对应数据模型：[`ModManifest.cs`](./api/dotnet/FrostCompose.ModUI.Contracts/ModManifest.cs)  
 > 开发者快速总览见：[mod-authoring-guide.md](../mod-authoring-guide.md) · [`docs/dev/README.md`](./README.md)
@@ -9,7 +9,8 @@
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `schema_version` | `int` | 建议 `2` | `1` | v2 清单契约版本；启用能力/依赖/规则/资产声明时设为 `2`。 |
+| `schema_version` | `int` | **是（必须为 `3`）** | `1` | Frost Compose `v0.2` 强契约版本；小于 `3` 的旧模组将被标记为 `OutdatedMod` 阻断加载并提示升级。 |
+| `network` | `NetworkManifestDto` | **是** | `null` | v3 必填联机语义声明：`{ "side": "both"\|"client_only"\|"server_only", "scope": "visual_only"\|"gameplay_shared"\|"server_logic"\|"client_tool", "sync_config": false }`；框架会对其与实际载荷执行 Fail-Fast 交叉审计。 |
 | `id` | `string` | **是** | `""` | 模组全局唯一 ID（推荐小写 `a-z0-9-_`，严禁 `..`、`/`、`\`），需与 `mods/<id>/` 目录名一致。 |
 | `name` | `string` | **是** | `""` | 控制台展示名称。 |
 | `version` | `string` | **是** | `"1.0.0"` | SemVer 版本号（如 `"0.1.0"`、`"1.2.0-beta.1"`）。 |
@@ -20,7 +21,7 @@
 | `priority` | `int` | 否 | `0` | 同一拓扑层内的加载顺序权重，**数值越小越早初始化**，同时决定链式 `FC_ACCESS_LAYER` Hook 顺序。 |
 | `enabled_by_default` | `bool` | 否 | `false` | 尚未生成 `mods/enabled_mods.json` 时的默认启用状态。 |
 | `rules` | `string[]` | 否 | `null` | 声明式规则 JSON 相对路径列表，随拓扑加载顺序自动注册到引擎。 |
-| `assets` | `AssetEntryDto[]` | 否 | `null` | 原生资产覆写声明，自动映射为 `vfs:<target>` 资源键。 |
+| `assets` | `AssetEntryDto[]` | 否 | `null` | 原生资产覆写声明，v3 要求填写正交资产域 `domain`（如 `asset.material.1p`、`asset.audio.weapon`、`ui.locale`、`gameplay.data`），自动映射为 `vfs:<domain>/<target>` 资源键。 |
 | `capabilities` | `CapabilityClaimDto[]` | 否 | `null` | 语义能力声明，自动映射为 `cap:<name>` 资源键。 |
 | `depends` | `ModConstraintDto[]` | 否 | `null` | 硬依赖清单；目标未安装/未启用或版本不满足时判定为 **Fatal**。 |
 | `conflicts` | `ModConstraintDto[]` | 否 | `null` | 显式声明硬互斥模组。 |

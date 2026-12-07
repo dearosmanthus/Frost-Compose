@@ -276,10 +276,15 @@ public sealed record ActivityLogEntry(string Timestamp, string Level, string Mes
 public sealed class RuntimeModDiagnosticEntryDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
     [JsonPropertyName("stage")] public string Stage { get; set; } = "";
     [JsonPropertyName("priority")] public int Priority { get; set; }
     [JsonPropertyName("load_order")] public int LoadOrder { get; set; } = -1;
     [JsonPropertyName("state")] public string State { get; set; } = "";
+    [JsonPropertyName("network_tier")] public string NetworkTier { get; set; } = "";
+    [JsonPropertyName("package_sha256")] public string PackageSha256 { get; set; } = "";
+    [JsonPropertyName("has_gameplay_config")] public bool HasGameplayConfig { get; set; }
+    [JsonPropertyName("gameplay_config_sha256")] public string GameplayConfigSha256 { get; set; } = "";
     [JsonPropertyName("yielded_to")] public string YieldedTo { get; set; } = "";
     [JsonPropertyName("reason")] public string Reason { get; set; } = "";
     [JsonPropertyName("claimed_resources")] public List<string> ClaimedResources { get; set; } = [];

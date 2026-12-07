@@ -5,6 +5,8 @@ namespace FrostCompose.ModUI.Contracts;
 
 public sealed class ModManifestDto
 {
+    public const int RequiredSchemaVersion = 3;
+
     [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 1;
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("name")] public string Name { get; set; } = "";
@@ -15,6 +17,9 @@ public sealed class ModManifestDto
     [JsonPropertyName("load_stage")] public string LoadStage { get; set; } = "runtime";
     [JsonPropertyName("priority")] public int Priority { get; set; }
     [JsonPropertyName("enabled_by_default")] public bool EnabledByDefault { get; set; }
+
+    /// <summary>v3 Contract: Required multiplayer consistency metadata audited against actual payloads.</summary>
+    [JsonPropertyName("network")] public NetworkManifestDto? Network { get; set; }
 
     /// <summary>Unified Package Payload 2: Optional relative paths to declarative World/Asset rule JSON files.</summary>
     [JsonPropertyName("rules")] public List<string>? Rules { get; set; }
@@ -76,11 +81,23 @@ public sealed class CompatWaiverDto
     [JsonPropertyName("note")] public string Note { get; set; } = "";
 }
 
+public sealed class NetworkManifestDto
+{
+    /// <summary>Supported: "both", "client_only", "server_only".</summary>
+    [JsonPropertyName("side")] public string Side { get; set; } = "";
+    /// <summary>Supported: "visual_only", "gameplay_shared", "server_logic", "client_tool".</summary>
+    [JsonPropertyName("scope")] public string Scope { get; set; } = "";
+    /// <summary>Whether config_file affects shared simulation and must be hashed into GameplayConfigHash.</summary>
+    [JsonPropertyName("sync_config")] public bool SyncConfig { get; set; }
+}
+
 public sealed class AssetEntryDto
 {
     [JsonPropertyName("path")] public string Path { get; set; } = "";
-    /// <summary>Supported: "overlay" (maps to vfs:&lt;target&gt;).</summary>
+    /// <summary>Supported: "overlay" (maps to vfs:&lt;domain&gt;/&lt;target&gt;).</summary>
     [JsonPropertyName("kind")] public string Kind { get; set; } = "overlay";
+    /// <summary>v3 Required orthogonal asset domain (e.g. asset.material.1p, asset.audio.weapon, ui.locale, gameplay.data).</summary>
+    [JsonPropertyName("domain")] public string Domain { get; set; } = "";
     [JsonPropertyName("target")] public string Target { get; set; } = "";
 }
 

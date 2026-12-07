@@ -23,7 +23,7 @@ namespace {
 #ifdef FC_RUNTIME_VERSION_RAW
 constexpr const char* kRuntimeVersion = FC_STR(FC_RUNTIME_VERSION_RAW);
 #else
-constexpr const char* kRuntimeVersion = "0.1.0";
+constexpr const char* kRuntimeVersion = "0.2.0";
 #endif
 
 std::string fmt_vec3(const float v[3]) {
@@ -86,7 +86,7 @@ void host_log_info(const char* mod_name, const char* message) {
 }
 
 bool is_supported_abi_version(uint32_t ver) noexcept {
-    return ver == 0 || ver == FC_SDK_ABI_VERSION_1 || ver == FC_SDK_ABI_VERSION;
+    return ver == FC_SDK_ABI_VERSION;
 }
 
 FcResult host_get_camera_pose(FcCameraPose* out_pose) {
@@ -220,6 +220,85 @@ FcResult host_set_mod_runtime_state(const char* mod_id, uint32_t state, const ch
     if (!mod_id || !*mod_id) return FC_ERR_INVALID_ARG;
     return RuntimeHost::instance().resource_registry().set_mod_runtime_state(
         mod_id, state, reason ? reason : "");
+}
+
+/* ---- C11 ABI v3 Generic Platform Primitives (IPC routing, ModAudit, RTTI/Settings, Engine Task) ---- */
+FcResult host_register_ipc_handler(
+    const char*      mod_id,
+    const char*      method_name,
+    FcModIpcCallback cb,
+    void*            user_data) {
+    if (!mod_id || !*mod_id || !method_name || !*method_name || !cb) {
+        return FC_ERR_INVALID_ARG;
+    }
+    const std::string method_copy(method_name);
+    const bool ok = RuntimeHost::instance().ipc_server().register_mod_method(
+        mod_id,
+        method_copy,
+        [cb, user_data, method_copy](const std::string& params_json,
+                                     std::string& out_result_json,
+                                     std::string& out_error_msg) -> bool {
+            std::vector<char> buf(65536u, '\0');
+            size_t out_len = 0;
+            FcResult rc = cb(method_copy.c_str(), params_json.c_str(),
+                             buf.data(), buf.size(), &out_len, user_data);
+            if (rc == FC_ERR_BUFFER_TOO_SMALL && out_len > 0 && out_len < fc::ipc::kMaxMessageBytes) {
+                buf.assign(out_len + 1u, '\0');
+                out_len = 0;
+                rc = cb(method_copy.c_str(), params_json.c_str(),
+                        buf.data(), buf.size(), &out_len, user_data);
+            }
+            if (rc != FC_OK) {
+                if (out_len > 0 && out_len <= buf.size()) {
+                    out_error_msg.assign(buf.data(), out_len);
+                } else {
+                    out_error_msg = "mod IPC handler returned error " + std::to_string(static_cast<int>(rc));
+                }
+                return false;
+            }
+            if (out_len > 0 && out_len <= buf.size()) {
+                out_result_json.assign(buf.data(), out_len);
+            } else {
+                out_result_json = "{}";
+            }
+            return true;
+        });
+    return ok ? FC_OK : FC_ERR_INVALID_ARG;
+}
+
+FcResult host_unregister_ipc_handler(const char* mod_id, const char* method_name) {
+    if (!mod_id || !*mod_id || !method_name || !*method_name) {
+        return FC_ERR_INVALID_ARG;
+    }
+    return RuntimeHost::instance().ipc_server().unregister_mod_method(mod_id, method_name)
+        ? FC_OK : FC_ERR_NOT_FOUND;
+}
+
+FcResult host_get_loaded_mods_manifest(
+    FcModAuditRecord* out_records,
+    size_t            capacity,
+    size_t*           out_count) {
+    return RuntimeHost::instance().get_loaded_mods_manifest_abi(out_records, capacity, out_count);
+}
+
+FcResult host_find_type_info(const char* type_name, FcTypeInfoView* out_view) {
+    return RuntimeHost::instance().find_type_info_abi(type_name, out_view);
+}
+
+FcResult host_find_type_field(const char* type_name, const char* field_name, FcFieldInfoView* out_field) {
+    return RuntimeHost::instance().find_type_field_abi(type_name, field_name, out_field);
+}
+
+FcResult host_get_settings_object(const char* settings_type_name, void** out_instance) {
+    return RuntimeHost::instance().get_settings_object_abi(settings_type_name, out_instance);
+}
+
+FcResult host_enqueue_engine_task(
+    FcEngineTaskCallback fn,
+    void*                user_data,
+    uint32_t             wait_for_completion,
+    uint32_t             timeout_ms) {
+    return RuntimeHost::instance().enqueue_engine_task_abi(fn, user_data, wait_for_completion, timeout_ms);
 }
 
 using Ws2ConnectFn = int (WINAPI*)(uintptr_t s, const void* name, int namelen);
@@ -516,6 +595,7 @@ void RuntimeHost::initialize_worker() {
 
     if (world_service_.init(fp_copy)) {
         bool rtti_ready = ensure_rtti_catalog();
+        settings_service_.init(fp_copy);
         world_composer_.init(fp_copy, &world_service_);
         asset_composer_.init(fp_copy, &world_service_);
 
@@ -608,6 +688,153 @@ void RuntimeHost::init_host_api() {
     host_api_.is_mod_enabled = &host_is_mod_enabled;
     host_api_.is_resource_claimed = &host_is_resource_claimed;
     host_api_.set_mod_runtime_state = &host_set_mod_runtime_state;
+
+    // ABI v3 generic platform primitives
+    host_api_.register_ipc_handler = &host_register_ipc_handler;
+    host_api_.unregister_ipc_handler = &host_unregister_ipc_handler;
+    host_api_.get_loaded_mods_manifest = &host_get_loaded_mods_manifest;
+    host_api_.find_type_info = &host_find_type_info;
+    host_api_.find_type_field = &host_find_type_field;
+    host_api_.get_settings_object = &host_get_settings_object;
+    host_api_.enqueue_engine_task = &host_enqueue_engine_task;
+}
+
+FcResult RuntimeHost::get_loaded_mods_manifest_abi(
+    FcModAuditRecord* out_records,
+    size_t            capacity,
+    size_t*           out_count) {
+    if (!out_count) return FC_ERR_INVALID_ARG;
+    const auto snap = build_merged_diagnostics_snapshot();
+
+    std::vector<FcModAuditRecord> records;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        for (const auto& m : snap.mods) {
+            if (m.state == fc::conflict::LifecycleState::Disabled) continue;
+            FcModAuditRecord rec{};
+            rec.struct_size = static_cast<uint32_t>(sizeof(FcModAuditRecord));
+            rec.abi_version = FC_SDK_ABI_VERSION;
+            std::snprintf(rec.mod_id, sizeof(rec.mod_id), "%s", m.id.c_str());
+            std::snprintf(rec.version, sizeof(rec.version), "%s", m.version.c_str());
+            rec.network_tier = static_cast<uint32_t>(m.network_tier);
+            switch (m.state) {
+                case fc::conflict::LifecycleState::Active:          rec.runtime_state = FC_MOD_STATE_ACTIVE; break;
+                case fc::conflict::LifecycleState::Partial:         rec.runtime_state = FC_MOD_STATE_PARTIAL; break;
+                case fc::conflict::LifecycleState::Yielded:         rec.runtime_state = FC_MOD_STATE_YIELDED; break;
+                case fc::conflict::LifecycleState::ConflictBlocked: rec.runtime_state = FC_MOD_STATE_CONFLICT_BLOCKED; break;
+                case fc::conflict::LifecycleState::OutdatedMod:     rec.runtime_state = FC_MOD_STATE_OUTDATED; break;
+                case fc::conflict::LifecycleState::AuditBlocked:    rec.runtime_state = FC_MOD_STATE_AUDIT_BLOCKED; break;
+                default:                                            rec.runtime_state = FC_MOD_STATE_FAILED; break;
+            }
+            const auto fit = manifest_fingerprints_.find(to_lower_ascii(m.id));
+            if (fit != manifest_fingerprints_.end() && fit->second.ok) {
+                std::memcpy(rec.package_sha256, fit->second.package_sha256, 32);
+                rec.has_gameplay_config = fit->second.has_gameplay_config ? 1u : 0u;
+                std::memcpy(rec.gameplay_config_sha256, fit->second.gameplay_config_sha256, 32);
+            }
+            records.push_back(rec);
+        }
+    }
+
+    *out_count = records.size();
+    if (!out_records) {
+        return FC_OK;
+    }
+    if (capacity < records.size()) {
+        return FC_ERR_BUFFER_TOO_SMALL;
+    }
+    for (size_t i = 0; i < records.size(); ++i) {
+        out_records[i] = records[i];
+    }
+    return FC_OK;
+}
+
+FcResult RuntimeHost::find_type_info_abi(const char* type_name, FcTypeInfoView* out_view) {
+    if (!type_name || !*type_name || !out_view) return FC_ERR_INVALID_ARG;
+    if (out_view->struct_size < sizeof(FcTypeInfoView)) return FC_ERR_BUFFER_TOO_SMALL;
+    if (!is_supported_abi_version(out_view->abi_version)) return FC_ERR_ABI_MISMATCH;
+
+    if (!ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto* te = rtti_catalog_.find_by_name(type_name);
+    if (!te) return FC_ERR_NOT_FOUND;
+
+    out_view->struct_size = static_cast<uint32_t>(sizeof(FcTypeInfoView));
+    out_view->abi_version = FC_SDK_ABI_VERSION;
+    out_view->type_info_va = te->type_info_va;
+    out_view->info_data_va = te->info_data_va;
+    out_view->super_va = te->super_va;
+    out_view->default_instance_va = te->default_instance_va;
+    out_view->total_size = te->total_size;
+    out_view->class_id = te->class_id;
+    out_view->field_count = static_cast<uint32_t>(te->fields.size());
+    out_view->is_class = te->is_class ? 1u : 0u;
+    std::snprintf(out_view->name, sizeof(out_view->name), "%s", te->name.c_str());
+    std::snprintf(out_view->super_name, sizeof(out_view->super_name), "%s", te->super_name.c_str());
+    return FC_OK;
+}
+
+FcResult RuntimeHost::find_type_field_abi(const char* type_name, const char* field_name, FcFieldInfoView* out_field) {
+    if (!type_name || !*type_name || !field_name || !*field_name || !out_field) return FC_ERR_INVALID_ARG;
+    if (out_field->struct_size < sizeof(FcFieldInfoView)) return FC_ERR_BUFFER_TOO_SMALL;
+    if (!is_supported_abi_version(out_field->abi_version)) return FC_ERR_ABI_MISMATCH;
+
+    if (!ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto* cur = rtti_catalog_.find_by_name(type_name);
+    if (!cur) return FC_ERR_NOT_FOUND;
+
+    std::unordered_set<uintptr_t> seen;
+    while (cur && seen.insert(cur->type_info_va).second) {
+        for (const auto& f : cur->fields) {
+            if (f.name == field_name) {
+                out_field->struct_size = static_cast<uint32_t>(sizeof(FcFieldInfoView));
+                out_field->abi_version = FC_SDK_ABI_VERSION;
+                out_field->offset = f.offset;
+                out_field->flags = f.flags;
+                out_field->field_type_va = f.field_type_va;
+                std::snprintf(out_field->name, sizeof(out_field->name), "%s", f.name.c_str());
+                std::snprintf(out_field->field_type_name, sizeof(out_field->field_type_name), "%s", f.field_type_name.c_str());
+                return FC_OK;
+            }
+        }
+        cur = cur->super_name.empty() ? nullptr : rtti_catalog_.find_by_name(cur->super_name);
+    }
+    return FC_ERR_NOT_FOUND;
+}
+
+FcResult RuntimeHost::get_settings_object_abi(const char* settings_type_name, void** out_instance) {
+    if (!settings_type_name || !*settings_type_name || !out_instance) return FC_ERR_INVALID_ARG;
+    *out_instance = nullptr;
+    if (!settings_service_.is_ready() || !ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    fc::bf1::settings::SettingsInstanceEntry entry{};
+    if (!settings_service_.find_settings(rtti_catalog_, settings_type_name, entry)) {
+        return FC_ERR_NOT_FOUND;
+    }
+    *out_instance = reinterpret_cast<void*>(entry.instance_va);
+    return FC_OK;
+}
+
+FcResult RuntimeHost::enqueue_engine_task_abi(
+    FcEngineTaskCallback fn,
+    void*                user_data,
+    uint32_t             wait_for_completion,
+    uint32_t             timeout_ms) {
+    if (!fn) return FC_ERR_INVALID_ARG;
+    if (!camera_controller_.is_hooked()) return FC_ERR_NOT_INITIALIZED;
+    auto fut = ipc_server_.engine_queue().enqueue([fn, user_data]() {
+        fn(user_data);
+        return true;
+    });
+    if (wait_for_completion) {
+        const uint32_t wait_ms = (timeout_ms == 0) ? 3000u : timeout_ms;
+        if (fut.wait_for(std::chrono::milliseconds(wait_ms)) != std::future_status::ready) {
+            return FC_ERR_BUSY;
+        }
+    }
+    return FC_OK;
 }
 
 bool RuntimeHost::is_mod_enabled_query(const std::string& mod_id) {
@@ -679,7 +906,8 @@ bool RuntimeHost::load_mod(
     const FcResult res = init_fn(&host_api_);
     if (out_init_rc) *out_init_rc = res;
     if (res != FC_OK) {
-        // Automatic startup-barrier rollback: release all hooks & resources claimed during failed init
+        // Automatic startup-barrier rollback: release all hooks, IPC handlers & resources claimed during failed init
+        ipc_server_.unregister_all_mod_methods(effective_id);
         resource_registry_.rollback_mod(effective_id);
         FreeLibrary(hMod);
         if (res == FC_ERR_CONFLICT) {
@@ -749,8 +977,10 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         }
     }
 
-    // Safety net: ensure any hooks or resources still held by this mod are released before FreeLibrary.
-    resource_registry_.rollback_mod(target.manifest_id.empty() ? target.name : target.manifest_id);
+    // Safety net: ensure any IPC handlers, hooks or resources still held by this mod are released before FreeLibrary.
+    const std::string effective_id = target.manifest_id.empty() ? target.name : target.manifest_id;
+    ipc_server_.unregister_all_mod_methods(effective_id);
+    resource_registry_.rollback_mod(effective_id);
 
     if (target.handle) {
         FreeLibrary(target.handle);
@@ -932,6 +1162,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
         mods_dir = rt_dir / L".." / L"mods";
     }
     std::vector<fc::conflict::ModManifest> manifests;
+    std::unordered_map<std::string, fc::audit::ModFingerprintResult> fingerprints;
     std::unordered_map<std::string, std::wstring> dll_paths;
     std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
 
@@ -1002,6 +1233,10 @@ void RuntimeHost::ensure_mod_resolution_plan() {
                     fc::conflict::extract_rule_claims_from_json(rule_raw, m.capabilities);
                 }
             }
+            fc::audit::ModFingerprintResult fp_res{};
+            if (fc::audit::compute_mod_fingerprint(dir.wstring(), m, fp_res)) {
+                fingerprints[low_id] = std::move(fp_res);
+            }
             manifests.push_back(std::move(m));
         }
     }
@@ -1013,6 +1248,14 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
 
     auto plan = fc::conflict::solve_mod_graph(manifests, force_launch);
+    for (auto& st : plan.mods) {
+        const auto fit = fingerprints.find(to_lower_ascii(st.id));
+        if (fit != fingerprints.end() && fit->second.ok) {
+            st.package_sha256 = fit->second.package_sha256_hex;
+            st.has_gameplay_config = fit->second.has_gameplay_config;
+            st.gameplay_config_sha256 = fit->second.gameplay_config_sha256_hex;
+        }
+    }
     resource_registry_.seed_manifests(manifests);
     fc::log::info("modhost", "resolved unified mod dependency & conflict plan", {
         {"mods_discovered", std::to_string(plan.mods.size())},
@@ -1046,6 +1289,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
 
     std::lock_guard<std::mutex> lk(mods_mu_);
     mod_resolution_ = std::move(plan);
+    manifest_fingerprints_ = std::move(fingerprints);
     manifest_dll_paths_ = std::move(dll_paths);
     manifest_rule_paths_ = std::move(rule_paths);
     mod_plan_resolved_ = true;
@@ -2381,6 +2625,64 @@ void RuntimeHost::register_ipc_methods() {
         return true;
     });
 
+    ipc_server_.register_method("list_settings", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!settings_service_.is_ready()) {
+            err = "SettingsManager not initialized";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "RTTI catalog not initialized";
+            return false;
+        }
+        std::string filter;
+        fc::json::extract_string_param(params, "filter", filter);
+        const std::string filter_low = to_lower_ascii(filter);
+
+        std::vector<fc::bf1::settings::SettingsInstanceEntry> entries;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            if (!settings_service_.list_settings(rtti_catalog_, entries)) {
+                err = "failed to enumerate live SystemSettings";
+                return false;
+            }
+        }
+
+        std::ostringstream oss;
+        oss << "{\"settings_manager_rva\":" << fc::json::hex_u64(settings_service_.settings_manager_ptr_rva())
+            << ",\"settings_manager_va\":" << fc::json::hex_u64(settings_service_.settings_manager_instance())
+            << ",\"total\":" << entries.size()
+            << ",\"items\":[";
+        bool first = true;
+        for (const auto& e : entries) {
+            if (!filter_low.empty() && to_lower_ascii(e.type_name).find(filter_low) == std::string::npos) {
+                continue;
+            }
+            if (!first) oss << ",";
+            first = false;
+            oss << "{\"name\":" << fc::json::quote(e.type_name)
+                << ",\"instance_va\":" << fc::json::hex_u64(e.instance_va)
+                << ",\"size\":" << e.total_size
+                << ",\"fields\":" << e.field_count << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("inspect_settings", [this](const std::string& params, std::string& out_res, std::string& err) {
+        std::string name;
+        if (!fc::json::extract_string_param(params, "name", name) || name.empty()) {
+            err = "missing required parameter: name";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "RTTI catalog not initialized";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(state_mu_);
+        return settings_service_.inspect_settings_json(rtti_catalog_, name, out_res, err);
+    });
+
     ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string&) {
         request_async_unload();
         out_res = "{\"unloading\":true}";
@@ -2419,7 +2721,9 @@ void RuntimeHost::shutdown_internal() {
         if (it->shutdown_fn) {
             it->shutdown_fn();
         }
-        resource_registry_.rollback_mod(it->manifest_id.empty() ? it->name : it->manifest_id);
+        const std::string eid = it->manifest_id.empty() ? it->name : it->manifest_id;
+        ipc_server_.unregister_all_mod_methods(eid);
+        resource_registry_.rollback_mod(eid);
     }
 
     // 2. Unhook engine hooks & centralized mod inline hooks before FreeLibrary.
@@ -2436,6 +2740,7 @@ void RuntimeHost::shutdown_internal() {
     }
 
     restore_offline_lsx_iat();
+    settings_service_.shutdown();
     asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();

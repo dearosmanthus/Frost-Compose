@@ -8,6 +8,7 @@
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/mod_audit.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
@@ -569,7 +570,7 @@ void test_conflict_solver_shared_vectors() {
     };
 
     const auto vec_objs = split_array(vectors_arr);
-    EXPECT_TRUE(vec_objs.size() == 10u);
+    EXPECT_TRUE(vec_objs.size() == 14u);
 
     for (const auto& vobj : vec_objs) {
         std::string vname;
@@ -620,6 +621,16 @@ void test_conflict_solver_shared_vectors() {
             std::string exp_st;
             if (fc::json::extract_string_param(exp_states_obj, m.id, exp_st)) {
                 EXPECT_TRUE(std::string(lifecycle_state_to_string(m.state)) == exp_st);
+            }
+        }
+
+        std::string exp_tiers_obj;
+        if (fc::json::extract_raw_param(exp_obj, "network_tiers", exp_tiers_obj)) {
+            for (const auto& m : res.mods) {
+                std::string exp_tier;
+                if (fc::json::extract_string_param(exp_tiers_obj, m.id, exp_tier)) {
+                    EXPECT_TRUE(std::string(network_tier_to_string(m.network_tier)) == exp_tier);
+                }
             }
         }
 
@@ -825,14 +836,18 @@ void test_declarative_rules_extraction_and_conflict() {
     })";
 
     ModManifest a{};
+    a.schema_version = kRequiredManifestSchemaVersion;
     a.id = "rule-mod-a";
     a.enabled = true;
+    a.network = {true, "both", "gameplay_shared", false};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_a, a.capabilities));
     EXPECT_TRUE(a.capabilities.size() == 3u);
 
     ModManifest b{};
+    b.schema_version = kRequiredManifestSchemaVersion;
     b.id = "rule-mod-b";
     b.enabled = true;
+    b.network = {true, "both", "gameplay_shared", false};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_b, b.capabilities));
     EXPECT_TRUE(b.capabilities.size() == 3u);
 
@@ -849,6 +864,105 @@ void test_declarative_rules_extraction_and_conflict() {
     }
     EXPECT_TRUE(replace_conflicts == 2); // weapon + world rule collisions
     EXPECT_TRUE(shared_adds == 1);       // additive soldier part coexists cleanly
+}
+
+void test_mod_audit_and_fingerprint() {
+    namespace fs = std::filesystem;
+    using namespace fc::conflict;
+    using namespace fc::audit;
+
+    // 1. Audit rejects visual_only declaring a world rule
+    ModManifest bad_visual{};
+    bad_visual.schema_version = kRequiredManifestSchemaVersion;
+    bad_visual.id = "sneaky-visual";
+    bad_visual.network = {true, "client_only", "visual_only", false};
+    bad_visual.capabilities.push_back({"rule:world:static:wall", "replace", ""});
+    const auto bad_res = audit_mod_manifest(bad_visual);
+    EXPECT_TRUE(!bad_res.ok && bad_res.audit_violation);
+
+    // 2. Deterministic SHA-256 PackageHash & personal config isolation
+    const fs::path tmp_dir = fs::temp_directory_path() / L"fc_test_mod_fingerprint_v02";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir / L"assets", ec);
+    fs::create_directories(tmp_dir / L"runtime", ec);
+
+    auto write_str = [](const fs::path& p, const std::string& s) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+
+    const std::string manifest_txt = R"({"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}})";
+    write_str(tmp_dir / L"mod.json", manifest_txt);
+    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"white"})");
+    write_str(tmp_dir / L"runtime" / L"debug.pdb", "ignored pdb symbols");
+    write_str(tmp_dir / L"config.json", R"({"hotkey":"F1"})");
+
+    ModManifest m{};
+    EXPECT_TRUE(parse_mod_manifest_json(manifest_txt, m));
+
+    ModFingerprintResult fp1{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp1));
+    EXPECT_TRUE(fp1.ok && fp1.package_sha256_hex.size() == 64u);
+    EXPECT_TRUE(fp1.hashed_file_count == 2u); // mod.json + assets/skin.json (pdb & config excluded)
+    EXPECT_TRUE(!fp1.has_gameplay_config);
+
+    // Changing personal config.json (sync_config=false) and debug.pdb MUST NOT alter PackageHash
+    write_str(tmp_dir / L"config.json", R"({"hotkey":"F9"})");
+    write_str(tmp_dir / L"runtime" / L"debug.pdb", "changed pdb bytes");
+    ModFingerprintResult fp2{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp2));
+    EXPECT_TRUE(fp2.package_sha256_hex == fp1.package_sha256_hex);
+
+    // Changing 1 byte in assets/skin.json MUST alter PackageHash immediately
+    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"black"})");
+    ModFingerprintResult fp3{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp3));
+    EXPECT_TRUE(fp3.package_sha256_hex != fp1.package_sha256_hex);
+
+    // Enabling sync_config=true hashes config.json into GameplayConfigHash separately
+    m.network.sync_config = true;
+    ModFingerprintResult fp4{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp4));
+    EXPECT_TRUE(fp4.has_gameplay_config && fp4.gameplay_config_sha256_hex.size() == 64u);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+void test_mod_ipc_routing() {
+    fc::ipc::PipeServer srv;
+    srv.register_method("ping", [](const std::string&, std::string& out, std::string&) {
+        out = R"({"ok":true})";
+        return true;
+    });
+
+    // Invalid tokens rejected
+    EXPECT_TRUE(!srv.register_mod_method("", "hello", [](const std::string&, std::string&, std::string&) { return true; }));
+    EXPECT_TRUE(!srv.register_mod_method("bad/id", "hello", [](const std::string&, std::string&, std::string&) { return true; }));
+
+    EXPECT_TRUE(srv.register_mod_method("demo-mod", "echo", [](const std::string& params, std::string& out, std::string&) {
+        out = R"({"echo":)" + fc::json::quote(params) + "}";
+        return true;
+    }));
+
+    const std::wstring pipe = LR"(\\.\pipe\FrostCompose_ModIpcTest_)" + std::to_wstring(GetCurrentProcessId());
+    EXPECT_TRUE(srv.start(pipe));
+    Sleep(50);
+
+    std::string resp;
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":1,"method":"mod:demo-mod.echo","params":{"v":42}})", resp));
+    EXPECT_TRUE(resp.find("\"echo\"") != std::string::npos);
+
+    // Built-in ping unaffected
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":2,"method":"ping"})", resp));
+    EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+
+    // Unregister all handlers for demo-mod removes mod:demo-mod.echo cleanly
+    EXPECT_TRUE(srv.unregister_all_mod_methods("demo-mod") == 1u);
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":3,"method":"mod:demo-mod.echo"})", resp));
+    EXPECT_TRUE(resp.find("\"error\"") != std::string::npos);
+
+    srv.stop();
 }
 
 } // namespace
@@ -870,7 +984,9 @@ int main() {
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
-        {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict}
+        {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
+        {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},
+        {"mod_ipc_routing", test_mod_ipc_routing}
     };
 
     for (const auto& c : cases) {

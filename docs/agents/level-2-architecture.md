@@ -19,7 +19,7 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 - `runtime/core/` must compile and unit-test cleanly without any BF1 binary or Frostbite headers.
 - Circular dependencies between `runtime/bf1/` subsystems are prohibited:
   - `typeinfo/` is the leaf dependency (depends only on `core/`).
-  - `world/`, `camera/`, `factory/`, and `assets/` may depend on `typeinfo/` and `core/`.
+  - `settings/`, `world/`, `camera/`, `factory/`, and `assets/` may depend on `typeinfo/` and `core/`.
   - `factory/` and `camera/` may consume read-only services from `world/`, never vice versa.
 - No module outside `runtime/bf1/` may dereference raw Frostbite pointers directly.
 
@@ -53,7 +53,7 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
   - Pipe I/O runs exclusively on a dedicated background worker thread.
   - Commands that touch Frostbite engine state (`GameWorld`, `EntityIterator`, `PhysicsRayQuery`, `RenderView`) **must** enqueue into a thread-safe command queue drained on a known safe engine tick/render hook, then return serialized snapshots to the I/O thread.
   - Never invoke Havok raycasts or Frostbite virtual methods directly from the IPC worker thread.
-- **Diagnostics IPC Contract**: `fc_runtime` starts the Named Pipe server *before* loading `early` and `runtime` mods and exposes `get_mod_diagnostics` (and enriched `list_mods`) returning per-mod 5-state lifecycle (`active`, `partial`, `yielded`, `conflict_blocked`, `failed`), effective claimed resources, load order, and structured `conflicts[]` so WPF displays startup conflicts immediately during game boot.
+- **Diagnostics IPC & Mod-Scoped Routing Contract**: `fc_runtime` starts the Named Pipe server *before* loading `early` and `runtime` mods, exposes `get_mod_diagnostics` (returning per-mod lifecycle state including `outdated_mod` / `audit_blocked`, objective `network_tier`, deterministic SHA-256 `package_sha256`, and `conflicts[]`), and supports mod-scoped IPC routing (`mod:<mod_id>.<method>`) via `FcHostApi::register_ipc_handler` with automatic cleanup on mod unload/rollback.
 
 ---
 
@@ -61,7 +61,11 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 
 1. **`typeinfo/` (RTTI Foundation)**
    - Discovers `FirstTypeInfo` via AOB scan, walks the linked list once on attach, and builds an immutable lookup table (`name -> TypeInfo*`, `class_id -> ClassInfo*`).
+   - Exposes read-only reflection views (`FcTypeInfoView`, `FcFieldInfoView`) to mods via `FcHostApi::find_type_info` / `find_type_field`.
    - Supports dumping the full catalog to JSON for offline inspection and regression diffs.
+2. **`settings/` (Generic `SettingsManager` Reflection Service — v0.2)**
+   - Discovers `g_SettingsManager` via unique AOB (`SettingsManager_GetSettings`) and safely traverses its SEH-guarded `TypeInfo* -> SystemSettings*` hash map (`+0xA8`) without invoking internal game functions.
+   - Exposes generic `get_settings_object` (C ABI v3) and read-only IPC diagnostics `list_settings` / `inspect_settings` (zero mod-specific logic).
 2. **`world/` (Entity & Physics Observation)**
    - Resolves `ClientGameContext` -> `ClientLevel` -> `GameWorld` dynamically on each tick; gracefully handles null pointers during menus, map transitions, and round resets.
    - Exposes value-type snapshots (`FcEntitySnapshot`: id, type name, team, health, world transform 4x4, velocity, flags) so consumers never hold raw `Entity*` across frames.
@@ -85,7 +89,8 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 
 - Pure C11 compatible (`#ifdef __cplusplus extern "C" { #endif`).
 - Every exported table and struct begins with `uint32_t struct_size;` and `uint32_t abi_version;`.
-- **Backward-Compatible Evolution**: New `FcHostApi` members are appended strictly at the end of the struct; callers check `abi_version` / `struct_size` before invoking v2+ slots so v1 mod DLLs remain ABI-safe.
+- **Strict Major Contract Policy (v0.2)**: `FC_SDK_ABI_VERSION = 3u` and `mod.json` `schema_version = 3` are strictly enforced without unbounded legacy fallback; outdated manifests fail closed as `OutdatedMod` before loading, and contradictory `network` declarations fail closed as `AuditBlocked` (`ManifestAuditViolation`).
+- **v3 Generic Platform Primitives**: `register_ipc_handler` / `unregister_ipc_handler`, `get_loaded_mods_manifest` (objective `FcNetworkTier` + deterministic SHA-256 `package_sha256` / `gameplay_config_sha256`), `find_type_info` / `find_type_field`, `get_settings_object`, and `enqueue_engine_task`.
 - All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`, `FcConflictInfo`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
 - Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes, including `FC_ERR_CONFLICT = -9`).
 - External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` in **deterministic topological order** (never filesystem alphabetical order). On shutdown, `fc_mod_shutdown()` runs in reverse load order before engine hooks drain and before `FreeLibrary()`.
