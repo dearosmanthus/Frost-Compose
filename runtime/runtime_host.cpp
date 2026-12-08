@@ -462,15 +462,16 @@ void RuntimeHost::initialize_worker() {
         }
     }
 
-    // Stage 0: Start instance-isolated IPC pipe (FC_IPC_PIPE or default pipe).
+    // Stage 0: Start instance-isolated IPC pipe (FC_IPC_PIPE or default pipe) — fail closed on error.
     const std::wstring pipe_env = get_env_wstr(L"FC_IPC_PIPE");
     ipc_pipe_name_ = pipe_env.empty() ? std::wstring(fc::ipc::kDefaultPipeName) : pipe_env;
     register_ipc_methods();
     if (!ipc_server_.start(ipc_pipe_name_)) {
-        fc::log::error("runtime", "Stage 0 failed to start IPC pipe", {
+        fc::log::error("runtime", "Stage 0 IPC pipe start FAILED (failing closed; Stage0Ready NOT signaled)", {
             {"instance_id", instance_id_},
             {"pipe", fc::pe::wide_to_utf8(ipc_pipe_name_)}
         });
+        return;
     }
 
     // Stage 0: White-box offline platform bootstrap (NativeLsxServer + OriginRegistryVirtualizer).
@@ -485,6 +486,7 @@ void RuntimeHost::initialize_worker() {
                 {"instance_id", instance_id_},
                 {"error", stage0_err}
             });
+            ipc_server_.stop();
             return;
         }
     }
@@ -498,9 +500,10 @@ void RuntimeHost::initialize_worker() {
     signal_named_event_if_set(L"FC_STAGE0_READY_EVENT");
 
     // Stage 1: Wait until host executable code is unpacked in memory (with explicit 30s timeout).
+    // Fail closed for BF1 offline hosts: never proceed to Stage 2 mod initialization if unpack failed.
+    bool unpacked = false;
     fc::scan::CompiledPattern unpack_probe{};
     if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
-        bool unpacked = false;
         for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
             if (!fc::scan::scan_module_exec(fp_copy, unpack_probe).empty()) {
                 unpacked = true;
@@ -515,13 +518,18 @@ void RuntimeHost::initialize_worker() {
             Sleep(100);
         }
         if (!unpacked && !shutting_down_.load(std::memory_order_acquire)) {
-            fc::log::warn("runtime", "Stage 1 unpack probe timed out (non-BF1 host or packed)", {
-                {"instance_id", instance_id_}
+            fc::log::error("runtime", "Stage 1 unpack probe timed out; blocking Stage 2 mod initialization (fail-closed)", {
+                {"instance_id", instance_id_},
+                {"is_bf1_offline", is_bf1_offline ? "true" : "false"}
             });
         }
     }
 
     if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if ((is_bf1_offline || force_offline_env) && !unpacked) {
         return;
     }
 

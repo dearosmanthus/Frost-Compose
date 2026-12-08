@@ -407,6 +407,18 @@ std::string to_lower_ascii_str(std::string s) {
     return s;
 }
 
+// Official verified EA/DICE signed BF1 Build 3779779 Datapack v2 binary digests (trusted SSOT).
+constexpr const char* kTrustedOfficialExeSha256    = "60d78c35b790751205597f717c1a42d6358ee564a859e28ee920f253e63b4383";
+constexpr const char* kTrustedOfficialDbdataSha256 = "80366388cacaa3ae59bcfae36ea47bed8e74dd0c814fb016136d7ceab5bd7fac";
+
+bool is_valid_sha256_hex(const std::string& s) {
+    if (s.size() != 64u) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 bool verify_datapack_v2_prelaunch(
     const std::filesystem::path& exe_path,
     const std::string& explicit_exe_sha,
@@ -414,70 +426,85 @@ bool verify_datapack_v2_prelaunch(
     std::string& out_err) {
     const std::filesystem::path dir = exe_path.parent_path();
     const std::filesystem::path dbdata_path = dir / L"dbdata.dll";
-
-    std::string expect_exe = to_lower_ascii_str(explicit_exe_sha);
-    std::string expect_dbdata = to_lower_ascii_str(explicit_dbdata_sha);
-
     const std::filesystem::path manifest_path = dir / L"datapack.json";
+
+    // Fail closed: official Datapack v2 manifest MUST exist alongside BF1OFFLINE.exe.
     std::error_code ec;
-    if (std::filesystem::exists(manifest_path, ec)) {
-        std::ifstream ifs(manifest_path, std::ios::binary);
-        if (!ifs) {
-            out_err = "Cannot read datapack.json in host directory";
-            return false;
-        }
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        const std::string raw = ss.str();
-
-        // Enforce schema_version == 2 when datapack.json is present
-        const size_t sv = raw.find("\"schema_version\"");
-        if (sv == std::string::npos) {
-            out_err = "datapack.json missing schema_version";
-            return false;
-        }
-        const size_t colon = raw.find(':', sv);
-        if (colon == std::string::npos) {
-            out_err = "datapack.json malformed schema_version";
-            return false;
-        }
-        size_t pos = colon + 1;
-        while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
-        const int schema_ver = std::atoi(raw.c_str() + pos);
-        if (schema_ver != 2) {
-            out_err = "Unsupported datapack schema_version=" + std::to_string(schema_ver) +
-                      " (Frost Compose v0.2 requires official Datapack v2, schema_version=2)";
-            return false;
-        }
-
-        auto extract_file_sha = [&](const char* filename) -> std::string {
-            const std::string needle = std::string("\"") + filename + "\"";
-            const size_t p = raw.find(needle);
-            if (p == std::string::npos) return {};
-            const size_t block_end = raw.find('}', p);
-            const size_t sp = raw.find("\"sha256\"", p);
-            if (sp == std::string::npos || (block_end != std::string::npos && sp > block_end)) return {};
-            const size_t q1 = raw.find('"', raw.find(':', sp) + 1);
-            if (q1 == std::string::npos) return {};
-            const size_t q2 = raw.find('"', q1 + 1);
-            if (q2 == std::string::npos) return {};
-            return to_lower_ascii_str(raw.substr(q1 + 1, q2 - q1 - 1));
-        };
-
-        if (expect_exe.empty()) expect_exe = extract_file_sha("BF1OFFLINE.exe");
-        if (expect_dbdata.empty()) expect_dbdata = extract_file_sha("dbdata.dll");
+    if (!std::filesystem::exists(manifest_path, ec)) {
+        out_err = "Missing official Datapack v2 manifest (datapack.json) alongside BF1OFFLINE.exe";
+        return false;
     }
 
-    if (!expect_exe.empty()) {
-        std::string actual;
-        if (!compute_file_sha256_lower(exe_path.wstring(), actual)) {
-            out_err = "Failed to hash BF1OFFLINE.exe before Stage 0";
-            return false;
-        }
-        if (actual != expect_exe) {
-            out_err = "BF1OFFLINE.exe SHA-256 mismatch (expected=" + expect_exe + ", actual=" + actual + ")";
-            return false;
-        }
+    std::ifstream ifs(manifest_path, std::ios::binary);
+    if (!ifs) {
+        out_err = "Cannot read datapack.json in host directory";
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+
+    // Enforce schema_version == 2, format == "fc-bf1-offline-datapack", target_game == "bf1"
+    const size_t sv = raw.find("\"schema_version\"");
+    if (sv == std::string::npos) {
+        out_err = "datapack.json missing schema_version";
+        return false;
+    }
+    const size_t colon = raw.find(':', sv);
+    if (colon == std::string::npos) {
+        out_err = "datapack.json malformed schema_version";
+        return false;
+    }
+    size_t pos = colon + 1;
+    while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+    const int schema_ver = std::atoi(raw.c_str() + pos);
+    if (schema_ver != 2) {
+        out_err = "Unsupported datapack schema_version=" + std::to_string(schema_ver) +
+                  " (Frost Compose v0.2 requires official Datapack v2, schema_version=2)";
+        return false;
+    }
+    if (raw.find("\"fc-bf1-offline-datapack\"") == std::string::npos ||
+        raw.find("\"bf1\"") == std::string::npos) {
+        out_err = "datapack.json format or target_game invalid";
+        return false;
+    }
+
+    auto extract_file_sha = [&](const char* filename) -> std::string {
+        const std::string needle = std::string("\"") + filename + "\"";
+        const size_t p = raw.find(needle);
+        if (p == std::string::npos) return {};
+        const size_t block_end = raw.find('}', p);
+        const size_t sp = raw.find("\"sha256\"", p);
+        if (sp == std::string::npos || (block_end != std::string::npos && sp > block_end)) return {};
+        const size_t sc = raw.find(':', sp);
+        if (sc == std::string::npos) return {};
+        const size_t q1 = raw.find('"', sc + 1);
+        if (q1 == std::string::npos) return {};
+        const size_t q2 = raw.find('"', q1 + 1);
+        if (q2 == std::string::npos) return {};
+        return to_lower_ascii_str(raw.substr(q1 + 1, q2 - q1 - 1));
+    };
+
+    const std::string manifest_exe_sha = extract_file_sha("BF1OFFLINE.exe");
+    const std::string manifest_db_sha = extract_file_sha("dbdata.dll");
+    if (!is_valid_sha256_hex(manifest_exe_sha) || !is_valid_sha256_hex(manifest_db_sha)) {
+        out_err = "datapack.json missing valid SHA-256 digests for BF1OFFLINE.exe or dbdata.dll";
+        return false;
+    }
+
+    // Never trust self-reported hashes alone: manifest AND optional CLI overrides MUST match
+    // FC's trusted official Datapack v2 release digests.
+    if (manifest_exe_sha != kTrustedOfficialExeSha256 || manifest_db_sha != kTrustedOfficialDbdataSha256) {
+        out_err = "datapack.json digests do not match FC official trusted Datapack v2 release record";
+        return false;
+    }
+    if (!explicit_exe_sha.empty() && to_lower_ascii_str(explicit_exe_sha) != kTrustedOfficialExeSha256) {
+        out_err = "Requested --expect-exe-sha256 is not in FC official trusted Datapack v2 release record";
+        return false;
+    }
+    if (!explicit_dbdata_sha.empty() && to_lower_ascii_str(explicit_dbdata_sha) != kTrustedOfficialDbdataSha256) {
+        out_err = "Requested --expect-dbdata-sha256 is not in FC official trusted Datapack v2 release record";
+        return false;
     }
 
     if (!std::filesystem::exists(dbdata_path, ec)) {
@@ -485,16 +512,26 @@ bool verify_datapack_v2_prelaunch(
         return false;
     }
 
-    if (!expect_dbdata.empty()) {
-        std::string actual;
-        if (!compute_file_sha256_lower(dbdata_path.wstring(), actual)) {
-            out_err = "Failed to hash paired dbdata.dll before Stage 0";
-            return false;
-        }
-        if (actual != expect_dbdata) {
-            out_err = "Paired dbdata.dll SHA-256 mismatch (expected=" + expect_dbdata + ", actual=" + actual + ")";
-            return false;
-        }
+    std::string actual_exe;
+    if (!compute_file_sha256_lower(exe_path.wstring(), actual_exe)) {
+        out_err = "Failed to hash BF1OFFLINE.exe before Stage 0";
+        return false;
+    }
+    if (actual_exe != kTrustedOfficialExeSha256) {
+        out_err = "BF1OFFLINE.exe SHA-256 mismatch (expected=" + std::string(kTrustedOfficialExeSha256) +
+                  ", actual=" + actual_exe + ")";
+        return false;
+    }
+
+    std::string actual_db;
+    if (!compute_file_sha256_lower(dbdata_path.wstring(), actual_db)) {
+        out_err = "Failed to hash paired dbdata.dll before Stage 0";
+        return false;
+    }
+    if (actual_db != kTrustedOfficialDbdataSha256) {
+        out_err = "Paired dbdata.dll SHA-256 mismatch (expected=" + std::string(kTrustedOfficialDbdataSha256) +
+                  ", actual=" + actual_db + ")";
+        return false;
     }
     return true;
 }
@@ -955,15 +992,26 @@ int cmd_launch(const LaunchOptions& opt) {
 
     const DWORD pid = pi.dwProcessId;
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
     CloseHandle(ready_ev);
 
-    const bool ipc_ok = wait_for_ipc_ready(pipe_name, 3000);
+    // Fail closed if the instance's IPC pipe is unreachable after Stage0Ready.
+    if (!wait_for_ipc_ready(pipe_name, 3000)) {
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][pid=" << pid
+                  << "][stage=Stage0] IPC pipe not reachable after Stage0Ready ("
+                  << wide_to_utf8(pipe_name) << "); terminating host\n";
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hProcess);
+        return 6;
+    }
+
+    CloseHandle(pi.hProcess);
     std::cout << "[OK] Launched PID " << pid
               << " instance=" << wide_to_utf8(inst_id)
               << " pipe=" << wide_to_utf8(pipe_name)
               << " stage0_ms=" << stage0_ms
-              << " ipc=" << (ipc_ok ? "ready" : "pending") << "\n";
+              << " ipc=ready\n";
     return 0;
 }
 

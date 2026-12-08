@@ -1882,16 +1882,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private void SavePersistedSettings()
     {
         if (_suppressSettingsSave) return;
-        _envService.SaveSettings(new LauncherSettings
-        {
-            GameDirectory = GameDirectory,
-            LaunchArgs = LaunchArgs,
-            LaunchDelayMs = LaunchDelayMs,
-            LaunchEarlyInject = LaunchEarlyInject,
-            Theme = ThemePreference.ToString(),
-            AccentColor = AccentColorHex,
-            OobeCompleted = _oobeCompleted
-        });
+        var current = _envService.LoadSettings();
+        current.GameDirectory = GameDirectory;
+        current.LaunchArgs = LaunchArgs;
+        current.LaunchDelayMs = LaunchDelayMs;
+        current.LaunchEarlyInject = LaunchEarlyInject;
+        current.Theme = ThemePreference.ToString();
+        current.AccentColor = AccentColorHex;
+        current.OobeCompleted = _oobeCompleted;
+        _envService.SaveSettings(current);
     }
 
     private void SetFeedback(string message, string tone)

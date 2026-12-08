@@ -731,16 +731,15 @@ await RunTestAsync("OfflineEnvironmentService Datapack v2 trusted import & zero-
         var qRes = env.QuarantineForeignFiles(steamBf1);
         Assert(qRes.Ok && !File.Exists(Path.Combine(steamBf1, "dinput8.dll")), "Quarantine must move foreign dinput8.dll out");
 
-        // Verify OOBE + Theme + Accent settings persistence & ThemeService color helpers
-        env.SaveSettings(new LauncherSettings
-        {
-            GameDirectory = steamBf1,
-            Theme = "System",
-            AccentColor = "#3B82F6",
-            OobeCompleted = true
-        });
+        // Verify UI settings update preserves SelectedLaunchProfile and PlayerName (regression for review #1)
+        var preserved = env.LoadSettings();
+        preserved.Theme = "System";
+        preserved.AccentColor = "#3B82F6";
+        preserved.OobeCompleted = true;
+        env.SaveSettings(preserved);
         var loadedSettings = env.LoadSettings();
-        Assert(loadedSettings.OobeCompleted && loadedSettings.Theme == "System" && loadedSettings.AccentColor == "#3B82F6",
+        Assert(loadedSettings.OobeCompleted && loadedSettings.Theme == "System" && loadedSettings.AccentColor == "#3B82F6" &&
+               loadedSettings.SelectedLaunchProfile == "offline" && loadedSettings.PlayerName == "AcePilot",
             "OOBE/Theme/Accent settings must persist cleanly");
         Assert(ThemeService.ParsePreference("system") == AppThemePreference.System, "ParsePreference(system)");
         Assert(ThemeService.NormalizeHex("3b82f6") == "#3B82F6", "NormalizeHex valid");
