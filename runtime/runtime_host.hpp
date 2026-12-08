@@ -3,6 +3,7 @@
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/camera/camera_controller.hpp"
 #include "bf1/factory/world_composer.hpp"
+#include "bf1/lsx/offline_bootstrap.hpp"
 #include "bf1/settings/settings_service.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "bf1/world/world_service.hpp"
@@ -76,9 +77,6 @@ private:
                   const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
     bool unload_mod(const std::string& name, std::string& out_err);
     fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
-    bool has_active_capability(std::string_view cap_key);
-    void ensure_offline_lsx_bootstrap();
-    void restore_offline_lsx_iat();
     void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_manifest_rules_if_present();
@@ -87,14 +85,17 @@ private:
 
     HMODULE                          self_module_ = nullptr;
     std::wstring                     runtime_dir_;
+    std::string                      instance_id_;
+    std::wstring                     ipc_pipe_name_;
     std::atomic<bool>                initialized_{false};
     std::atomic<bool>                shutting_down_{false};
     std::atomic<bool>                unload_requested_{false};
+    std::atomic<int64_t>             stage0_ready_qpc_{0};
+    std::atomic<int64_t>             stage1_unpacked_qpc_{0};
+    std::atomic<int64_t>             engine_ready_qpc_{0};
+    std::atomic<int64_t>             mods_ready_qpc_{0};
 
-    uintptr_t                        lsx_connect_target_ = 0;
-    void*                            lsx_connect_trampoline_ = nullptr;
-    uint8_t                          lsx_connect_orig_bytes_[16]{};
-    size_t                           lsx_connect_stolen_len_ = 0;
+    fc::bf1::lsx::OfflineBootstrap   offline_bootstrap_;
 
     mutable std::mutex               state_mu_;
     fc::pe::ModuleFingerprint        host_fingerprint_;

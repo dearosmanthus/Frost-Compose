@@ -177,12 +177,23 @@ public sealed class LauncherService
         return "";
     }
 
-    public Task<LauncherExecResult> LaunchAndInjectAsync(string exePath, string args = "", int delayMs = 4000, bool earlyInject = true, bool forceLaunch = false, CancellationToken ct = default)
+    public Task<LauncherExecResult> LaunchAndInjectAsync(
+        string exePath,
+        string args = "",
+        int delayMs = 0,
+        bool earlyInject = true,
+        bool forceLaunch = false,
+        string gameAssetsDir = "",
+        string playerName = "",
+        CancellationToken ct = default)
     {
+        string assetsArg = string.IsNullOrWhiteSpace(gameAssetsDir) ? "" : $" --game-assets-dir \"{gameAssetsDir}\"";
         string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
-        string earlyFlag = earlyInject ? " --early" : $" --delay-ms {delayMs}";
+        string playerArg = string.IsNullOrWhiteSpace(playerName) ? "" : $" --player-name \"{playerName}\"";
         string forceFlag = forceLaunch ? " --force-launch" : "";
-        return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\"{earlyFlag}{forceFlag}", ct);
+        _ = delayMs;
+        _ = earlyInject;
+        return RunLauncherAsync($"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg} --dll \"{RuntimeDllPath}\"{forceFlag}", ct);
     }
 
     public long GetRuntimeLogFileSize()

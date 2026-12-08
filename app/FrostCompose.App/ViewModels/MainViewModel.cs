@@ -1218,20 +1218,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            var regRes = _envService.EnsureOriginRegistryForOffline();
-            if (!regRes.Ok)
+            var dpCheck = _envService.VerifyInstalledDatapackIntegrity();
+            if (!dpCheck.Ok)
             {
-                AddLog("WARN", regRes.Message);
+                AddLog("ERR", dpCheck.Message);
+                SetFeedback("官方 Datapack v2 完整性校验失败，无法进入离线启动", "error");
+                return;
             }
 
-            string exePath = Path.Combine(GameDirectory, OfflineEnvironmentService.OfflineExeName);
-            AddLog("INFO", forceLaunch ? "正在强制启动离线版..." : "正在启动离线版...");
+            string exePath = _envService.OfflineHostExePath;
+            AddLog("INFO", forceLaunch ? "正在强制启动离线版（Datapack v2 隔离模式）..." : "正在启动离线版（Datapack v2 隔离模式）...");
             var res = await _launcher.LaunchAndInjectAsync(
                 exePath,
                 LaunchArgs,
                 LaunchDelayMs,
                 LaunchEarlyInject,
-                forceLaunch);
+                forceLaunch,
+                gameAssetsDir: GameDirectory,
+                playerName: EnvironmentSnapshot.ConfiguredPlayerName);
 
             if (res.Ok)
             {

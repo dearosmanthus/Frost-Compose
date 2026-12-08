@@ -561,8 +561,8 @@ await RunTestAsync("Portable LauncherService path resolution", () =>
     return Task.CompletedTask;
 });
 
-// Test 14: OfflineEnvironmentService full Steam/EA App Vanilla <-> Offline lifecycle + datapack SHA-256 verification
-await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EAAC clean switch", () =>
+// Test 14: OfflineEnvironmentService Datapack v2 trusted import, read-only game dir & zero-HKLM profile switching
+await RunTestAsync("OfflineEnvironmentService Datapack v2 trusted import & zero-mutation switching", () =>
 {
     string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_env_test_" + Guid.NewGuid().ToString("N")[..8]);
     try
@@ -571,7 +571,7 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
         string steamBf1 = Path.Combine(tmpRoot, "SteamBF1");
         string eaBf1 = Path.Combine(tmpRoot, "EaAppBF1");
 
-        // Create mock vanilla Steam BF1 directory (with Steam-only files)
+        // Create mock vanilla Steam BF1 directory (read-only assets source)
         Directory.CreateDirectory(Path.Combine(steamBf1, "Data"));
         Directory.CreateDirectory(Path.Combine(steamBf1, "Patch"));
         Directory.CreateDirectory(Path.Combine(steamBf1, "Core"));
@@ -582,116 +582,149 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
         File.WriteAllText(Path.Combine(steamBf1, "EAStore.ini"), "[General]\nStoreName=Steam\n");
         File.WriteAllText(Path.Combine(steamBf1, "installScript.vdf"), "\"InstallScript\" {}");
 
-        // Create mock vanilla EA App BF1 directory (no Steam files)
+        // Create mock vanilla EA App BF1 directory
         Directory.CreateDirectory(Path.Combine(eaBf1, "Data"));
         Directory.CreateDirectory(Path.Combine(eaBf1, "Patch"));
         Directory.CreateDirectory(Path.Combine(eaBf1, "Core"));
         File.WriteAllBytes(Path.Combine(eaBf1, "bf1.exe"), "VANILLA_BF1_EXE"u8.ToArray());
         File.WriteAllBytes(Path.Combine(eaBf1, "dbdata.dll"), vanillaDbBytes);
 
+        string ShaOf(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+        string vanillaDbSha = ShaOf(vanillaDbBytes);
+
+        byte[] offExeBytes = "OFFLINE_3779779_EXE"u8.ToArray();
+        byte[] offDbBytes = "OFFLINE_2018_DBDATA"u8.ToArray();
+        string offExeSha = ShaOf(offExeBytes);
+        string offDbSha = ShaOf(offDbBytes);
+
+        string officialPackPath = Path.Combine(tmpRoot, "bf1-offline-v2.fcdatapack");
+        string untrustedPackPath = Path.Combine(tmpRoot, "unofficial-self-hashed.fcdatapack");
+        string legacyV1PackPath = Path.Combine(tmpRoot, "legacy-v1.fcdatapack");
+        string thirdPartyZipPath = Path.Combine(tmpRoot, "third-party-patch.zip");
+
+        var v2Manifest = new DatapackManifest
+        {
+            SchemaVersion = 2,
+            Format = "fc-bf1-offline-datapack",
+            Id = "bf1-offline-base-3779779",
+            Name = "BF1 Offline Base Datapack (Build 3779779)",
+            Version = "2.0.0",
+            TargetGame = "bf1",
+            MinFrameworkVersion = "0.2.0",
+            Files =
+            [
+                new DatapackFileEntry { Path = "BF1OFFLINE.exe", Role = "offline_executable", Size = offExeBytes.Length, Sha256 = offExeSha },
+                new DatapackFileEntry { Path = "dbdata.dll", Role = "offline_dbdata", Size = offDbBytes.Length, Sha256 = offDbSha }
+            ]
+        };
+
+        void CreateV2Pack(string outPath, DatapackManifest mf, byte[] exeBytes, byte[] dbBytes, string? extraEntry = null)
+        {
+            using var z = ZipFile.Open(outPath, ZipArchiveMode.Create);
+            using (var sw = new StreamWriter(z.CreateEntry("datapack.json").Open()))
+                sw.Write(JsonSerializer.Serialize(mf));
+            using (var s = z.CreateEntry("BF1OFFLINE.exe").Open()) s.Write(exeBytes);
+            using (var s = z.CreateEntry("dbdata.dll").Open()) s.Write(dbBytes);
+            if (!string.IsNullOrEmpty(extraEntry))
+            {
+                using var s = z.CreateEntry(extraEntry).Open();
+                s.Write("FORBIDDEN_EXTRA"u8);
+            }
+        }
+
+        CreateV2Pack(officialPackPath, v2Manifest, offExeBytes, offDbBytes);
+        CreateV2Pack(untrustedPackPath, v2Manifest, "OTHER_EXE_BYTES"u8.ToArray(), offDbBytes);
+        CreateV2Pack(legacyV1PackPath, new DatapackManifest
+        {
+            SchemaVersion = 1,
+            Format = "fc-bf1-offline-datapack",
+            Id = "bf1-offline-base-3779779",
+            Name = "Legacy v1",
+            Version = "1.0.0",
+            TargetGame = "bf1",
+            Files = v2Manifest.Files
+        }, offExeBytes, offDbBytes, extraEntry: "2042LSX.dll");
+        File.WriteAllBytes(thirdPartyZipPath, File.ReadAllBytes(officialPackPath));
+
+        string officialArchiveSha = OfflineEnvironmentService.ComputeSha256(officialPackPath);
+        var trustedCatalog = new DefaultTrustedDatapackCatalog([
+            new TrustedDatapackRelease
+            {
+                ArchiveSha256 = officialArchiveSha,
+                Id = "bf1-offline-base-3779779",
+                Version = "2.0.0",
+                HostBuild = "3779779",
+                MinFrameworkVersion = "0.2.0",
+                MaxFrameworkVersion = "0.2.99",
+                OfflineExeSha256 = offExeSha,
+                OfflineDbdataSha256 = offDbSha
+            }
+        ]);
+
         var mockReg = new MockOriginRegistry(OfflineEnvironmentService.DefaultEaDesktopClientPath);
         var mockProc = new MockProcessChecker();
-        var env = new OfflineEnvironmentService(appRoot, mockReg, mockProc);
+        var env = new OfflineEnvironmentService(appRoot, mockReg, mockProc, trustedCatalog);
 
+        // Without any datapack, Vanilla remains fully usable
         var eaSnap = env.InspectEnvironment(eaBf1);
         Assert(eaSnap.IsValidBf1Directory && eaSnap.Storefront == "EA App" && eaSnap.Mode == GameEnvironmentMode.Vanilla,
             $"Expected EA App Vanilla, got {eaSnap.Storefront}/{eaSnap.Mode}");
 
         var steamSnap = env.InspectEnvironment(steamBf1);
-        Assert(steamSnap.IsValidBf1Directory && steamSnap.Storefront == "Steam" && steamSnap.Mode == GameEnvironmentMode.Vanilla,
+        Assert(steamSnap.IsValidBf1Directory && steamSnap.Storefront.Contains("Steam") && steamSnap.Mode == GameEnvironmentMode.Vanilla,
             $"Expected Steam Vanilla, got {steamSnap.Storefront}/{steamSnap.Mode}");
-        Assert(!steamSnap.IsDatapackImported && !steamSnap.CanLaunchOffline, "Should require datapack import first");
+        Assert(!steamSnap.IsDatapackImported && !steamSnap.CanLaunchOffline, "Should require official datapack v2 import first");
 
-        // Build synthetic .fcdatapack archive
-        byte[] offExeBytes = "OFFLINE_3779779_EXE"u8.ToArray();
-        byte[] offLsxBytes = "OFFLINE_2042LSX_DLL"u8.ToArray();
-        byte[] offDbBytes = "OFFLINE_2018_DBDATA"u8.ToArray();
-        string dpPath = Path.Combine(tmpRoot, "test.fcdatapack");
-        string badDpPath = Path.Combine(tmpRoot, "tampered.fcdatapack");
+        // Reject non-official / legacy v1 / third-party .zip / loose directory
+        Assert(!env.ImportDatapack(untrustedPackPath).Ok, "Unofficial self-hashed pack not in trusted catalog must be rejected");
+        Assert(!env.ImportDatapack(legacyV1PackPath).Ok, "Legacy v1 pack with 2042LSX.dll must be rejected");
+        Assert(!env.ImportDatapack(thirdPartyZipPath).Ok, "Non-.fcdatapack third-party .zip must be rejected");
+        Assert(!env.ImportDatapack(steamBf1).Ok, "Loose directory must be rejected");
 
-        string ShaOf(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
-        string vanillaDbSha = ShaOf(vanillaDbBytes);
-        string offDbSha = ShaOf(offDbBytes);
+        // Import official trusted v2 .fcdatapack
+        var impRes = env.ImportDatapack(officialPackPath);
+        Assert(impRes.Ok, $"Official Datapack v2 import failed: {impRes.Message}");
+        Assert(File.Exists(env.OfflineHostExePath) && File.Exists(env.OfflineDbdataPath),
+            "BF1OFFLINE.exe and paired dbdata.dll must reside inside DatapackDir");
 
-        var dpManifest = new DatapackManifest
-        {
-            SchemaVersion = 1,
-            Format = "fc-bf1-offline-datapack",
-            Id = "test-datapack",
-            Name = "Test BF1 Offline Datapack",
-            Version = "1.0.0",
-            TargetGame = "bf1",
-            Files =
-            [
-                new DatapackFileEntry { Path = "BF1OFFLINE.exe", Role = "offline_executable", ReplacesVanilla = false, Size = offExeBytes.Length, Sha256 = ShaOf(offExeBytes) },
-                new DatapackFileEntry { Path = "2042LSX.dll", Role = "lsx_emulator", ReplacesVanilla = false, Size = offLsxBytes.Length, Sha256 = ShaOf(offLsxBytes) },
-                new DatapackFileEntry { Path = "dbdata.dll", Role = "offline_dbdata", ReplacesVanilla = true, Size = offDbBytes.Length, Sha256 = offDbSha }
-            ],
-            RegistryOverrides = [new DatapackRegistryOverride()]
-        };
-
-        void CreatePack(string outPath, byte[] dbPayload)
-        {
-            using var z = ZipFile.Open(outPath, ZipArchiveMode.Create);
-            using (var sw = new StreamWriter(z.CreateEntry("datapack.json").Open()))
-                sw.Write(JsonSerializer.Serialize(dpManifest));
-            using (var s = z.CreateEntry("BF1OFFLINE.exe").Open()) s.Write(offExeBytes);
-            using (var s = z.CreateEntry("2042LSX.dll").Open()) s.Write(offLsxBytes);
-            using (var s = z.CreateEntry("dbdata.dll").Open()) s.Write(dbPayload);
-        }
-
-        CreatePack(badDpPath, "TAMPERED_DBDATA_000"u8.ToArray());
-        var badRes = env.ImportDatapack(badDpPath);
-        Assert(!badRes.Ok, "Tampered datapack SHA-256 must be rejected");
-
-        CreatePack(dpPath, offDbBytes);
-        var impRes = env.ImportDatapack(dpPath);
-        Assert(impRes.Ok, $"Datapack import failed: {impRes.Message}");
-
-        // Switch Steam Vanilla -> Offline
+        // Switch Vanilla -> Offline (profile switch only; ZERO writes to gameDir or HKLM!)
         var toOff = env.SwitchToOffline(steamBf1);
         Assert(toOff.Ok, $"SwitchToOffline failed: {toOff.Message}");
-        Assert(File.Exists(Path.Combine(steamBf1, "BF1OFFLINE.exe")), "BF1OFFLINE.exe must be deployed");
-        Assert(File.Exists(Path.Combine(steamBf1, "2042LSX.dll")), "2042LSX.dll must be deployed");
-        Assert(OfflineEnvironmentService.ComputeSha256(Path.Combine(steamBf1, "dbdata.dll")) == offDbSha, "dbdata.dll must be offline hash");
-        Assert(mockReg.ClientPath == OfflineEnvironmentService.OfflineOriginClientPath, "Origin ClientPath must redirect to sdiagnhost.exe");
-        Assert(File.Exists(Path.Combine(steamBf1, "steam_appid.txt")) && File.Exists(Path.Combine(steamBf1, "installScript.vdf")),
-            "Steam metadata files must remain intact");
+        Assert(!File.Exists(Path.Combine(steamBf1, "BF1OFFLINE.exe")), "BF1OFFLINE.exe must NEVER be copied into game dir");
+        Assert(!File.Exists(Path.Combine(steamBf1, "2042LSX.dll")), "2042LSX.dll must NEVER be deployed");
+        Assert(OfflineEnvironmentService.ComputeSha256(Path.Combine(steamBf1, "dbdata.dll")) == vanillaDbSha,
+            "Game dir dbdata.dll must remain 100% untouched");
+        Assert(mockReg.ClientPath == OfflineEnvironmentService.DefaultEaDesktopClientPath,
+            "HKLM Origin ClientPath must NEVER be modified by v0.2");
 
         var offSnap = env.InspectEnvironment(steamBf1);
-        Assert(offSnap.Mode == GameEnvironmentMode.OfflineReady && offSnap.CanLaunchOffline && offSnap.HasVanillaBackup,
-            $"Expected OfflineReady with backup, got {offSnap.Mode}, backup={offSnap.HasVanillaBackup}");
+        Assert(offSnap.Mode == GameEnvironmentMode.OfflineReady && offSnap.CanLaunchOffline,
+            $"Expected OfflineReady, got {offSnap.Mode}");
 
-        // Save credentials + simulate generated license_cache.txt
+        // Failed re-import of invalid/tampered pack MUST preserve existing valid datapack & selected Offline profile
+        Assert(!env.ImportDatapack(untrustedPackPath).Ok, "Invalid pack must fail");
+        var afterFailedImport = env.InspectEnvironment(steamBf1);
+        Assert(afterFailedImport.IsDatapackImported && afterFailedImport.Mode == GameEnvironmentMode.OfflineReady && afterFailedImport.CanLaunchOffline,
+            "Failed import must preserve existing valid datapack and active Offline profile");
+
+        // Save player name (must NOT create plaintext config.txt in gameDir!)
         var credRes = env.SaveOfflineCredentials(steamBf1, "pilot@example.com", "secret123", "AcePilot");
         Assert(credRes.Ok, $"SaveOfflineCredentials failed: {credRes.Message}");
-        File.WriteAllText(Path.Combine(steamBf1, "license_cache.txt"), "1026023||TEST_TOKEN");
+        Assert(!File.Exists(Path.Combine(steamBf1, "config.txt")), "Must NEVER write plaintext config.txt into gameDir");
+        Assert(env.InspectEnvironment(steamBf1).ConfiguredPlayerName == "AcePilot", "ConfiguredPlayerName must persist");
 
-        // Switch Offline -> Vanilla (EAAC clean)
+        // Switch Offline -> Vanilla -> Offline (pure profile switch, zero disk/registry mutation)
         var toVan = env.SwitchToVanilla(steamBf1);
-        Assert(toVan.Ok, $"SwitchToVanilla failed: {toVan.Message}");
-        Assert(!File.Exists(Path.Combine(steamBf1, "BF1OFFLINE.exe")), "BF1OFFLINE.exe must be removed in Vanilla mode");
-        Assert(!File.Exists(Path.Combine(steamBf1, "2042LSX.dll")), "2042LSX.dll must be removed in Vanilla mode");
-        Assert(!File.Exists(Path.Combine(steamBf1, "config.txt")), "config.txt must be parked out of game dir in Vanilla mode");
-        Assert(!File.Exists(Path.Combine(steamBf1, "license_cache.txt")), "license_cache.txt must be parked out of game dir in Vanilla mode");
-        Assert(OfflineEnvironmentService.ComputeSha256(Path.Combine(steamBf1, "dbdata.dll")) == vanillaDbSha, "Vanilla dbdata.dll must be restored byte-for-byte");
-        Assert(mockReg.ClientPath == OfflineEnvironmentService.DefaultEaDesktopClientPath, "Origin ClientPath must be restored");
-        Assert(File.Exists(Path.Combine(steamBf1, "steam_appid.txt")) && File.Exists(Path.Combine(steamBf1, "EAStore.ini")),
-            "Steam files must remain untouched after returning to Vanilla");
-
-        // Switch back to Offline: parked credentials & license_cache.txt must auto-restore
+        Assert(toVan.Ok && env.InspectEnvironment(steamBf1).Mode == GameEnvironmentMode.Vanilla,
+            "SwitchToVanilla must switch profile cleanly");
         var toOff2 = env.SwitchToOffline(steamBf1);
-        Assert(toOff2.Ok, $"Second SwitchToOffline failed: {toOff2.Message}");
-        Assert(File.Exists(Path.Combine(steamBf1, "license_cache.txt")), "license_cache.txt must restore on return to Offline");
-        var (email, pass, pname) = OfflineEnvironmentService.ParseConfigTxt(Path.Combine(steamBf1, "config.txt"));
-        Assert(email == "pilot@example.com" && pass == "secret123" && pname == "AcePilot",
-            $"Credentials did not survive Vanilla roundtrip: {email}/{pname}");
+        Assert(toOff2.Ok && env.InspectEnvironment(steamBf1).Mode == GameEnvironmentMode.OfflineReady,
+            "Second SwitchToOffline must succeed cleanly");
 
-        // Simulate Steam Verify Integrity restoring dbdata.dll while offline files remain -> MixedOrIncomplete
-        File.WriteAllBytes(Path.Combine(steamBf1, "dbdata.dll"), vanillaDbBytes);
-        var mixedSnap = env.InspectEnvironment(steamBf1);
-        Assert(mixedSnap.Mode == GameEnvironmentMode.MixedOrIncomplete && !mixedSnap.CanLaunchOffline,
-            $"Expected MixedOrIncomplete after Steam verify simulation, got {mixedSnap.Mode}");
+        // Tampering with installed BF1OFFLINE.exe fails integrity check BEFORE launch
+        File.WriteAllBytes(env.OfflineHostExePath, "TAMPERED_HOST"u8.ToArray());
+        Assert(!env.VerifyInstalledDatapackIntegrity().Ok, "Tampered installed host must fail pre-launch integrity verification");
+        Assert(!env.InspectEnvironment(steamBf1).CanLaunchOffline, "Tampered host must not be launchable");
 
         // Simulate legacy foreign files + safe quarantine
         File.WriteAllText(Path.Combine(steamBf1, "dinput8.dll"), "legacy");

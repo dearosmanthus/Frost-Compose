@@ -57,7 +57,27 @@
 - **Root Cause**: Replacing `(MeshSet*, MeshMaterialVariation*)` on an existing slot (`[0..10]`) reuses its already-registered `WorldRenderScene` handle (`+0x30`), whereas a newly appended slot with an unregistered handle is skipped by the renderer.
 - **Fix / Rule**: Prefer in-place replacement of existing customization slots (`asset_replace_soldier_part`) unless registering a new `WorldRenderScene` handle.
 
-## 12. Gating built-in offline LSX bootstrap on `OriginSessionKey` hangs `BF1OFFLINE.exe` before `WinMain`
-- **Symptom**: `BF1OFFLINE.exe` launches, unpacks in memory, and `fc_runtime.dll` attaches cleanly, yet the game hangs indefinitely without a window and `FirstTypeInfo` stays empty (`typeinfo_hits=0`).
-- **Root Cause**: In pure FC offline mode (`!has_relaunch_bootstrap`), `fc_launcher.exe` sets `OriginSessionKey` in the child environment before `CreateProcessW`. Gating `RuntimeHost::ensure_offline_lsx_bootstrap()` on `!is_bf1_bootstrapped_env()` (which checks `OriginSessionKey`) causes `fc_runtime.dll` to skip loading `2042LSX.dll` and redirecting `ws2_32!connect` (`3215/3216 -> 30721`), leaving `dbdata.dll` blocked waiting on an unbound LSX port.
-- **Fix / Rule**: Gate `ensure_offline_lsx_bootstrap()` only on `GetModuleHandleW(L"2042LSX.dll") == nullptr && !has_external_lsx_bootstrap_env()` (`BF1_PORT_BOOTSTRAPPED`), never on `OriginSessionKey`.
+## 12. Gating built-in offline LSX bootstrap on `OriginSessionKey` hangs `BF1OFFLINE.exe` before `WinMain` *(superseded by `v0.2`)*
+- **Symptom**: In `v0.1`, `BF1OFFLINE.exe` unpacked in memory yet hung before `WinMain` when `OriginSessionKey` suppressed LSX bootstrap.
+- **Root Cause**: `fc_launcher` seeded `OriginSessionKey` before launching, while `v0.1` `RuntimeHost` treated `OriginSessionKey` as an external LSX owner.
+- **Fix / Rule**: Retired in `v0.2`: `fc_launcher` launches `BF1OFFLINE.exe` with `CREATE_SUSPENDED` and `RuntimeHost` unconditionally initializes white-box `OfflineBootstrap` (`NativeLsxServer` + `OriginRegistryVirtualizer`) during Stage 0 before signaling `Stage0Ready` -> `ResumeThread`.
+
+## 13. Hooking Win11 `ws2_32` / `kernelbase` / `advapi32` fails on `ENDBR64` (`F3 0F 1E FA`) or races with null trampoline
+- **Symptom**: `InlineHookManager::install` rejects Win11 system API prologues or crashes a concurrent caller entering the detour before `*out_trampoline` is stored.
+- **Root Cause**: Win11 CET-enabled system DLLs begin with `F3 0F 1E FA` (`ENDBR64`, 2-byte opcode `0x0F 0x1E`), and publishing `*out_trampoline` *after* patching target bytes leaves a race window where another thread enters the detour with a null original-function pointer.
+- **Fix / Rule**: Decode `0x0F 0x1E` in `decode_x64_insn`, and always publish `*out_trampoline = next_stub; MemoryBarrier();` BEFORE `VirtualProtect` + `memcpy` of the target jump bytes.
+
+## 14. `BF1OFFLINE.exe` exits with `0x186A1` or `"Battlefield 1 failed to start"` when launched outside `<game_dir>`
+- **Symptom**: Running `BF1OFFLINE.exe` from an isolated `datapack/` directory with `CWD = <game_dir>` immediately exits with `0x186A1` (`100001`), or fails at `Data\layout.toc` / `Data\initfs_Win32`.
+- **Root Cause**: Both `Core\Activation64.dll` (spawning `<exe_dir>\Core\ActivationUI.exe /SMOID=...`) and Frostbite 3 asset loading (`\\?\<exe_dir>\Data\layout.toc`, `Patch\layout.toc`) resolve relative to `GetModuleFileNameW(NULL)` (`<exe_dir>`), NOT `CWD`.
+- **Fix / Rule**: Keep `BF1OFFLINE.exe` and paired official `dbdata.dll` together in the verified Datapack v2 directory (so Windows natively resolves `dbdata.dll` from `<exe_dir>` with zero `LoadLibraryExW` hook), create 3 non-elevated zero-copy NTFS directory junctions (`Core`, `Data`, `Patch` -> `<game_dir>`), and set `CWD = <game_dir>`. Always remove junctions via `RemoveDirectoryW` (never recursive delete).
+
+## 15. Origin LSX v3 uses NUL-terminated AES-128-ECB/PKCS#7 hex frames (not 4-byte length prefix)
+- **Symptom**: Treating Origin LSX TCP frames as 4-byte length-prefixed XML or plaintext after handshake causes immediate disconnect or protocol stall in `dbdata.dll`.
+- **Root Cause**: OriginSDK LSX v3 terminates every wire frame with `\0`. After plaintext `Challenge` / `ChallengeResponse` / `ChallengeAccepted`, both sides encrypt UTF-8 XML with AES-128-ECB + PKCS#7 as lowercase hex strings; handshake key is `{0x00..0x0F}`, and session key is derived via `seed = ((accepted_resp[0] << 8) | accepted_resp[1]) + 0x3D` followed by 16 iterations of MSVC LCG `s = s * 214013u + 2531011u; key[i] = (s >> 16) & 0xFF` (`dbdata.dll` `0x18005509A..0x18005510A`).
+- **Fix / Rule**: Implemented and vector-tested in `runtime/bf1/lsx/lsx_crypto.{hpp,cpp}` and `native_lsx_server.{hpp,cpp}`.
+
+## 16. Second concurrent `BF1OFFLINE.exe` exits silently before `GameRenderer` due to global instance mutex
+- **Symptom**: During same-machine dual-open, the second `BF1OFFLINE.exe` completes LSX handshake and unpacks, then exits silently before creating its window.
+- **Root Cause**: Frostbite 3 BF1 enforces single-instance execution via a named kernel mutant `Global\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex`.
+- **Fix / Rule**: In Stage 0 (`OfflineBootstrap`), hook `kernelbase!CreateMutexExW` via `InlineHookManager` and suffix names containing `_Instance_Mutex` with `_<instance_id>` so each launched instance has its own isolated mutex without modifying the binary.

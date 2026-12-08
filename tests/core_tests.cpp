@@ -1,5 +1,12 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/factory/world_composer.hpp"
+#include "bf1/lsx/lsx_crypto.hpp"
+#include "bf1/lsx/native_lsx_server.hpp"
+#include "bf1/lsx/offline_bootstrap.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
@@ -13,8 +20,6 @@
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
 #include "core/vtable_hook.hpp"
-
-#include <windows.h>
 
 #include <atomic>
 #include <cstring>
@@ -965,6 +970,182 @@ void test_mod_ipc_routing() {
     srv.stop();
 }
 
+void test_lsx_crypto_m1_vectors() {
+    using namespace fc::bf1::lsx;
+
+    // Exact M1-captured handshake vector from BF1OFFLINE.exe Run 2 CONN#1
+    std::string resp_hex;
+    EXPECT_TRUE(encrypt_lsx_hex(kHandshakeKey, "cacf897a20b6d612ad0c05e011df52bb", resp_hex));
+    EXPECT_TRUE(resp_hex == "5c52e8cad4f98994fe6f70983a747f36dfed364c78fe236f0bc551024e21e048954f64f2e4e86e9eee82d20216684899");
+
+    std::string accepted_hex;
+    EXPECT_TRUE(encrypt_lsx_hex(kHandshakeKey, "bace894187655ac376adec37a981821d", accepted_hex));
+    EXPECT_TRUE(accepted_hex == "280bf90a06c1348de4a249fb17ea4c8ff7a461a0811d5019e3b5368cb86f4cd1954f64f2e4e86e9eee82d20216684899");
+
+    std::array<uint8_t, 16> sess_key{};
+    EXPECT_TRUE(derive_session_key_from_accepted_response(accepted_hex, sess_key));
+
+    // Decrypt exact M1-captured GetConfig ciphertext from CONN#1
+    std::string plain;
+    EXPECT_TRUE(decrypt_lsx_hex(
+        sess_key,
+        "cb91f3baac848d3fe0f3ec15815dab2cb968ba3e850836f408fabb2ece899363bceec6b7ddc478270d193320700c4eb9c880c659458f39a60224f71afa20a7c4f50b030207428eb937864cc9be04cbc10cf6f30c8573734a605985b169a159a0",
+        plain));
+    EXPECT_TRUE(plain == R"(<LSX><Request recipient="EbisuSDK" id="2"><GetConfig version="3"/></Request></LSX>)");
+}
+
+void test_native_lsx_server_loopback_and_dual_instance() {
+    using namespace fc::bf1::lsx;
+    namespace fs = std::filesystem;
+
+    // Create isolated temporary license cache file
+    const fs::path lic_path = fs::temp_directory_path() / L"fc_test_lsx_lic_1026023.lic";
+    {
+        std::ofstream ofs(lic_path, std::ios::trunc);
+        ofs << "1026023||TEST_MACHINE_GAME_TOKEN_XYZ_12345\n";
+    }
+
+    NativeLsxConfig cfg_a{};
+    cfg_a.player_name = "HostAlpha";
+    cfg_a.persona_id = 1201610001ULL;
+    cfg_a.user_id = 1001006900001ULL;
+    cfg_a.license_cache_path = lic_path.wstring();
+
+    NativeLsxConfig cfg_b{};
+    cfg_b.player_name = "ClientBeta";
+    cfg_b.persona_id = 1201610002ULL;
+    cfg_b.user_id = 1001006900002ULL;
+    cfg_b.license_cache_path = lic_path.wstring();
+
+    NativeLsxServer srv_a;
+    NativeLsxServer srv_b;
+    std::string err;
+    EXPECT_TRUE(srv_a.start(cfg_a, err));
+    EXPECT_TRUE(srv_b.start(cfg_b, err));
+    EXPECT_TRUE(srv_a.port() != 0 && srv_b.port() != 0);
+    EXPECT_TRUE(srv_a.port() != srv_b.port()); // Simultaneous dynamic ports never collide
+
+    auto run_client_handshake = [](uint16_t port, const std::string& expected_name,
+                                   uint64_t expected_persona, bool check_license) -> bool {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        if (connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            closesocket(s);
+            return false;
+        }
+        auto recv_nul = [&](std::string& out) -> bool {
+            out.clear();
+            char ch = 0;
+            while (true) {
+                int n = recv(s, &ch, 1, 0);
+                if (n <= 0) return false;
+                if (ch == '\0') return true;
+                out.push_back(ch);
+            }
+        };
+        auto send_nul = [&](const std::string& m) -> bool {
+            std::string w = m;
+            w.push_back('\0');
+            return send(s, w.data(), static_cast<int>(w.size()), 0) == static_cast<int>(w.size());
+        };
+
+        std::string challenge;
+        if (!recv_nul(challenge) || challenge.find("<Challenge") == std::string::npos) { closesocket(s); return false; }
+
+        const std::string ckey = "bace894187655ac376adec37a981821d";
+        const std::string cr =
+            R"(<LSX><Request recipient="EALS" id="1"><ChallengeResponse response="00" key=")" + ckey +
+            R"(" version="3"><ContentId>1026023</ContentId></ChallengeResponse></Request></LSX>)";
+        if (!send_nul(cr)) { closesocket(s); return false; }
+
+        std::string accepted;
+        if (!recv_nul(accepted) || accepted.find("<ChallengeAccepted") == std::string::npos) { closesocket(s); return false; }
+        const size_t rp = accepted.find("response=\"");
+        if (rp == std::string::npos) { closesocket(s); return false; }
+        const size_t re = accepted.find('"', rp + 10);
+        const std::string resp_hex = accepted.substr(rp + 10, re - (rp + 10));
+
+        std::array<uint8_t, 16> skey{};
+        if (!derive_session_key_from_accepted_response(resp_hex, skey)) { closesocket(s); return false; }
+
+        // Encrypted GetProfile
+        std::string enc, raw, dec;
+        if (!encrypt_lsx_hex(skey, R"(<LSX><Request recipient="EbisuSDK" id="3"><GetProfile index="0" version="3"/></Request></LSX>)", enc)) { closesocket(s); return false; }
+        if (!send_nul(enc) || !recv_nul(raw) || !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
+        if (dec.find("Persona=\"" + expected_name + "\"") == std::string::npos ||
+            dec.find("PersonaId=\"" + std::to_string(expected_persona) + "\"") == std::string::npos) {
+            closesocket(s);
+            return false;
+        }
+
+        if (check_license) {
+            if (!encrypt_lsx_hex(skey, R"(<LSX><Request recipient="EbisuSDK" id="5"><RequestLicense UserId="1" RequestTicket="abc" TicketEngine="0" version="3"/></Request></LSX>)", enc)) { closesocket(s); return false; }
+            if (!send_nul(enc) || !recv_nul(raw) || !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
+            if (dec.find("License=\"TEST_MACHINE_GAME_TOKEN_XYZ_12345\"") == std::string::npos) {
+                closesocket(s);
+                return false;
+            }
+        }
+        closesocket(s);
+        return true;
+    };
+
+    EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL, true));
+    EXPECT_TRUE(run_client_handshake(srv_b.port(), "ClientBeta", 1201610002ULL, true));
+    EXPECT_TRUE(srv_a.stats().license_served && !srv_a.stats().license_missing);
+    EXPECT_TRUE(srv_b.stats().license_served && !srv_b.stats().license_missing);
+
+    srv_a.stop();
+    srv_b.stop();
+    std::error_code ec;
+    fs::remove(lic_path, ec);
+}
+
+void test_offline_bootstrap_registry_virtualizer() {
+    using namespace fc::bf1::lsx;
+
+    fc::core::InlineHookManager hooks;
+    OfflineBootstrap boot;
+    NativeLsxConfig cfg{};
+    cfg.player_name = "VirtRegTest";
+    cfg.persona_id = 1201619999ULL;
+    cfg.user_id = 1001006999999ULL;
+
+    std::string err;
+    EXPECT_TRUE(boot.start_stage0(hooks, cfg, "inst-unit-1", err));
+    EXPECT_TRUE(boot.is_active() && boot.lsx_port() != 0);
+
+    // Querying HKLM\SOFTWARE\Wow6432Node\Origin\ClientPath must be satisfied in-process
+    HKEY hk = nullptr;
+    EXPECT_TRUE(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\Origin", 0, KEY_READ, &hk) == ERROR_SUCCESS);
+    EXPECT_TRUE(hk != nullptr);
+    wchar_t val[260]{};
+    DWORD cb = sizeof(val);
+    DWORD type = 0;
+    EXPECT_TRUE(RegQueryValueExW(hk, L"ClientPath", nullptr, &type, reinterpret_cast<LPBYTE>(val), &cb) == ERROR_SUCCESS);
+    EXPECT_TRUE(type == REG_SZ && std::wstring(val) == L"C:\\Windows\\System32\\sdiagnhost.exe");
+    EXPECT_TRUE(RegCloseKey(hk) == ERROR_SUCCESS);
+
+    // Single-instance mutex scoping: creating the BF1 mutex must not collide with the unscoped name
+    HANDLE hUnscoped = CreateMutexW(nullptr, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex");
+    EXPECT_TRUE(hUnscoped != nullptr);
+    HANDLE hScopedVerify = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex_inst-unit-1");
+    EXPECT_TRUE(hScopedVerify != nullptr);
+    if (hScopedVerify) CloseHandle(hScopedVerify);
+    if (hUnscoped) CloseHandle(hUnscoped);
+
+    const auto tel = boot.telemetry();
+    EXPECT_TRUE(tel.stage0_ready_qpc > 0 && tel.first_reg_query_qpc >= tel.stage0_ready_qpc);
+
+    boot.shutdown(hooks);
+    EXPECT_TRUE(!boot.is_active());
+    EXPECT_TRUE(hooks.active_hook_count() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -986,7 +1167,10 @@ int main() {
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
         {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},
-        {"mod_ipc_routing", test_mod_ipc_routing}
+        {"mod_ipc_routing", test_mod_ipc_routing},
+        {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
+        {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
+        {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer}
     };
 
     for (const auto& c : cases) {

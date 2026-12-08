@@ -7,11 +7,11 @@
 ## 1. Repository Layout & Strict Dependency DAG
 
 ```text
-launcher/       -> depends on Windows API only (loads runtime/fc_runtime.dll; never links bf1 internals)
-runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs; owns HookHub, ResourceRegistry, ConflictSolver)
-runtime/bf1/    -> depends on runtime/core/ (BF1-specific RTTI, world, camera, factory, assets)
-runtime/sdk/    -> pure C11/C ABI headers (fc_sdk.h); zero C++ STL, zero internal core/bf1 headers
-app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC & mod.json manifests (zero csproj references to mods/)
+launcher/       -> depends on Windows API + runtime/core/conflict_solver & mod_audit (CREATE_SUSPENDED Stage 0 barrier, Datapack v2 pre-launch SHA-256 check, NTFS junctions; never links bf1 internals)
+runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs; owns HookHub, InlineHookManager, ResourceRegistry, ConflictSolver, ModAudit)
+runtime/bf1/    -> depends on runtime/core/ (BF1-specific lsx, typeinfo, settings, world, camera, factory, assets)
+runtime/sdk/    -> pure C11/C ABI headers (fc_sdk.h v3); zero C++ STL, zero internal core/bf1 headers
+app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC, official Datapack v2 trusted catalog & mod.json v3 manifests (zero csproj references to mods/)
 mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .fcmod zip); depends ONLY on runtime/sdk/ & FrostCompose.ModUI.Contracts; NEVER committed to core repo
 ```
 
@@ -47,18 +47,23 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 - Never throw C++ exceptions across engine callbacks, Hook trampolines, or C ABI boundaries.
 - Structured log format: `[ISO-8601 UTC] [LEVEL] [subsystem] message | key=value ...` written to a dedicated runtime log file (never inside BF1's protected install folders unless explicitly configured; default next to Frost Compose runtime directory).
 
-### 2.4 Named Pipe IPC (`\\.\pipe\FrostCompose`)
+### 2.4 Named Pipe IPC (`\\.\pipe\FrostCompose` / Instance-Isolated `FC_IPC_PIPE`)
 - Framing: 4-byte little-endian unsigned length prefix + UTF-8 JSON-RPC 2.0 payload (cap max message size at 4 MiB).
+- **Instance Isolation (`v0.2`)**: Each launched instance receives a unique `FC_INSTANCE_ID` and optional `FC_IPC_PIPE` (defaulting to `\\.\pipe\FrostCompose` for single-instance mode, or `\\.\pipe\FrostCompose_<instance_id>` for multi-instance / dual-open LAN) plus an isolated `Local\FC_Stage0Ready_<instance_id>` sync event.
 - Threading invariant:
   - Pipe I/O runs exclusively on a dedicated background worker thread.
   - Commands that touch Frostbite engine state (`GameWorld`, `EntityIterator`, `PhysicsRayQuery`, `RenderView`) **must** enqueue into a thread-safe command queue drained on a known safe engine tick/render hook, then return serialized snapshots to the I/O thread.
   - Never invoke Havok raycasts or Frostbite virtual methods directly from the IPC worker thread.
-- **Diagnostics IPC & Mod-Scoped Routing Contract**: `fc_runtime` starts the Named Pipe server *before* loading `early` and `runtime` mods, exposes `get_mod_diagnostics` (returning per-mod lifecycle state including `outdated_mod` / `audit_blocked`, objective `network_tier`, deterministic SHA-256 `package_sha256`, and `conflicts[]`), and supports mod-scoped IPC routing (`mod:<mod_id>.<method>`) via `FcHostApi::register_ipc_handler` with automatic cleanup on mod unload/rollback.
+- **Diagnostics IPC & Mod-Scoped Routing Contract**: `fc_runtime` starts the Named Pipe server during Stage 0 (before `ResumeThread` and before loading `early`/`runtime` mods), exposes `status` (including `offline_platform` and `lifecycle_qpc` ordering telemetry), `get_mod_diagnostics`, and supports mod-scoped IPC routing (`mod:<mod_id>.<method>`) via `FcHostApi::register_ipc_handler` with automatic cleanup on mod unload/rollback.
 
 ---
 
 ## 3. BF1 Engine Layer Contracts (`runtime/bf1/`)
 
+0. **`lsx/` (White-Box Offline Platform & Stage 0 Bootstrap — v0.2)**
+   - Owns `lsx_crypto` (Windows CNG AES-128-ECB + PKCS#7 & OriginSDK v3 LCG session key derivation), `NativeLsxServer` (dynamic `127.0.0.1:0` TCP server with configurable `PlayerName`/`PersonaId`/`UserId` and private local license cache `%LOCALAPPDATA%\FrostCompose\licenses\1026023.lic`), and `OfflineBootstrap` (`ws2_32!connect` loopback redirection + `OriginRegistryVirtualizer` for `SOFTWARE\Wow6432Node\Origin\ClientPath` via `InlineHookManager`).
+   - Runs synchronously in Stage 0 before `fc_launcher` calls `ResumeThread(pi.hThread)`; paired official `dbdata.dll` resolves natively from the same Datapack v2 directory without `LoadLibraryExW` interception.
+   - Replaces `2042LSX.dll` and `_FUCK_EA_App.reg` completely; `cap:bf1.bootstrap.relaunch` is retired.
 1. **`typeinfo/` (RTTI Foundation)**
    - Discovers `FirstTypeInfo` via AOB scan, walks the linked list once on attach, and builds an immutable lookup table (`name -> TypeInfo*`, `class_id -> ClassInfo*`).
    - Exposes read-only reflection views (`FcTypeInfoView`, `FcFieldInfoView`) to mods via `FcHostApi::find_type_info` / `find_type_field`.
@@ -105,7 +110,7 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 > Full Chinese specification & schemas: [`docs/mod-architecture-and-conflicts.md`](../mod-architecture-and-conflicts.md).
 
 1. **Unified Package Morphology (`mods/<mod-id>/` & `.fcmod` zip)**
-   - A single `mod.json` (v2, backward-compatible with v1) governs up to 4 composable payloads:
+   - A single `mod.json` (`schema_version = 3` strictly enforced) governs up to 4 composable payloads:
      1. **Code** (`runtime_dll`): C-ABI native DLL using `fc_sdk.h`.
      2. **Rules** (`rules/`): Zero-code declarative JSON rules consumed directly by `WorldComposer` and `AssetComposer`.
      3. **Assets** (`assets/`): Frost Compose native static asset overlays and future native VFS overlays (Frost Compose is strictly `.fcmod`-native and does **not** support Frosty `.fbmod` formats in core).

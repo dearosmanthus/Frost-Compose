@@ -115,7 +115,10 @@ $Bf1Sources = @(
     "runtime\bf1\world\world_service.cpp",
     "runtime\bf1\factory\world_composer.cpp",
     "runtime\bf1\assets\asset_composer.cpp",
-    "runtime\bf1\camera\camera_controller.cpp"
+    "runtime\bf1\camera\camera_controller.cpp",
+    "runtime\bf1\lsx\lsx_crypto.cpp",
+    "runtime\bf1\lsx\native_lsx_server.cpp",
+    "runtime\bf1\lsx\offline_bootstrap.cpp"
 )
 $Bf1Objs = @()
 foreach ($src in $Bf1Sources) {
@@ -144,7 +147,7 @@ foreach ($src in $RuntimeSources) {
     $RuntimeObjs += $fullObj
 }
 $RuntimeDll = Join-Path $BuildDir "fc_runtime.dll"
-Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-o", $RuntimeDll))
+Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $RuntimeDll))
 
 Write-Host "[5/6] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
@@ -156,7 +159,7 @@ Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $Conf
 Write-Host "[6/6] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"
 $TestSrc = Join-Path $RepoRoot "tests\core_tests.cpp"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-o", $TestExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $TestExe))
 
 $DummyExe = Join-Path $BuildDir "fc_dummy_host.exe"
 $DummySrc = Join-Path $RepoRoot "tests\dummy_host.cpp"
