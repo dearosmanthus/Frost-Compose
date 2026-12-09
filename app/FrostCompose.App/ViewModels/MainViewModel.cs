@@ -42,6 +42,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private bool _disposed;
     private bool _polling;
+    private int _targetGamePid;
     private bool _suppressSettingsSave;
     private long _lastRuntimeLogSize = -1;
     private bool _lastRuntimeLogTruncated;
@@ -1239,6 +1240,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             if (res.Ok)
             {
+                var pidMatch = System.Text.RegularExpressions.Regex.Match(res.Output ?? "", @"\bPID\s+(\d+)\b");
+                if (pidMatch.Success && int.TryParse(pidMatch.Groups[1].Value, out int parsedPid))
+                {
+                    _targetGamePid = parsedPid;
+                }
+                var pipeMatch = System.Text.RegularExpressions.Regex.Match(res.Output ?? "", @"\bpipe=(\S+)");
+                if (pipeMatch.Success)
+                {
+                    _ipc.SetTarget(pipeMatch.Groups[1].Value);
+                }
                 AddLog("OK", "离线版已启动");
                 SetFeedback("离线版已启动", "success");
             }
@@ -1403,6 +1414,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 {
                     IsRuntimeConnected = false;
                     RuntimeStatus = null;
+                    _targetGamePid = 0;
+                    _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
                     _runtimeLoadedMods.Clear();
                     RefreshModCatalogLocal();
                 }
@@ -1410,7 +1423,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             var statusRes = await _ipc.CallAsync<RuntimeStatusDto>("status", connectTimeoutMs: 350, ioTimeoutMs: 1200);
-            if (statusRes.Ok && statusRes.Value is not null)
+            if (statusRes.Ok && statusRes.Value is not null &&
+                (_targetGamePid <= 0 || statusRes.Value.Pid == _targetGamePid))
             {
                 bool newlyConnected = !IsRuntimeConnected;
                 RuntimeStatus = statusRes.Value;

@@ -17,6 +17,12 @@ docs/dev/
 ├── declarative-rules.md                       # 零代码声明式规则（rules/*.json）与资产覆写规范
 ├── ui-plugins.md                              # Tier-1 config_schema 与 Tier-2 WPF UI 插件（含深浅主题与滚轮规范）
 ├── ipc-reference.md                           # Named Pipe (\\.\pipe\FrostCompose) JSON-RPC 2.0 参考
+├── analyze/                                   # BF1 (Frostbite 3) 实证逆向分析与底层机制速查
+│   ├── README.md                              # 基线指纹、文档导航与通用开发避坑纪律
+│   ├── 01-offline-bootstrap-and-lsx.md        # Datapack v2 布局、三段启动时序与 Origin LSX v3 协议
+│   ├── 02-engine-reflection-and-settings.md   # TypeInfo/SettingsManager 反射、核心设置与 CString 红线
+│   ├── 03-client-state-machine-and-server-lifecycle.md # Client 状态机、建房/直连序列与服务端生命周期
+│   └── 04-udp-socket-abi-and-ghost-bitstream.md        # MSVC x64 UDP Socket 虚表 ABI 与 Ghost 比特流约束
 └── api/                                       # 配套开发 API（可直接复制到独立模组仓库使用）
     ├── native/
     │   └── fc_sdk.h                           # 与 runtime/sdk/fc_sdk.h 同步的纯 C11 ABI v3 头文件
@@ -61,6 +67,7 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 - **只需简单表单配置**：在 `mod.json` 中填写 `config_file` + `config_schema`（Tier-1）。参考 [ui-plugins.md](./ui-plugins.md)。
 - **需要引擎级 Hook / 世界采样 / 帧回调 / 自定义行为**：编写 C/C++ DLL 接入 [`fc_sdk.h`](./api/native/fc_sdk.h)。参考 [native-c-abi.md](./native-c-abi.md)。
 - **需要预设管理器 / 联动控件 / 独立弹窗 / 实时 IPC 调试**：实现 [`IModConfigProvider`](./api/dotnet/FrostCompose.ModUI.Contracts/IModConfigProvider.cs)（Tier-2）。参考 [ui-plugins.md](./ui-plugins.md) 与 [ipc-reference.md](./ipc-reference.md)。
+- **需要查阅 BF1 底层状态机、反射布局、MSVC x64 虚表 ABI 或离线 LSX/UDP 联机避坑**：参考 [`analyze/README.md`](./analyze/README.md)。
 
 ---
 

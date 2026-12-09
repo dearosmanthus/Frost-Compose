@@ -852,14 +852,30 @@ int cmd_launch(const LaunchOptions& opt) {
         work_dir = assets_p;
     }
 
-    // Instance-unique identity, Stage 0 sync event, and IPC pipe isolation
+    // Instance-unique identity, Stage 0 sync event, and IPC pipe isolation.
+    // When neither --instance-id nor --pipe is given, use \\.\pipe\FrostCompose if free,
+    // or auto-isolate to \\.\pipe\FrostCompose_<inst_id> when another instance already owns it.
     const std::wstring inst_id = opt.instance_id.empty()
         ? (L"fc_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()))
         : opt.instance_id;
-    const std::wstring pipe_name = !opt.pipe_name.empty()
-        ? opt.pipe_name
-        : (opt.instance_id.empty() ? std::wstring(kDefaultPipe) : (std::wstring(kDefaultPipe) + L"_" + inst_id));
-    const std::wstring ready_event_name = L"Local\\FC_Stage0Ready_" + inst_id;
+    std::wstring pipe_name;
+    if (!opt.pipe_name.empty()) {
+        pipe_name = opt.pipe_name;
+    } else if (!opt.instance_id.empty()) {
+        pipe_name = std::wstring(kDefaultPipe) + L"_" + inst_id;
+    } else {
+        const BOOL default_busy = WaitNamedPipeW(kDefaultPipe, 1);
+        const DWORD pipe_err = GetLastError();
+        if (default_busy || pipe_err == ERROR_SEM_TIMEOUT || pipe_err == ERROR_ACCESS_DENIED) {
+            pipe_name = std::wstring(kDefaultPipe) + L"_" + inst_id;
+        } else {
+            pipe_name = kDefaultPipe;
+        }
+    }
+    const std::wstring ready_event_name =
+        L"Local\\FC_Stage0Ready_" + inst_id + L"_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64());
 
     HANDLE ready_ev = CreateEventW(nullptr, TRUE, FALSE, ready_event_name.c_str());
     if (!ready_ev) {
@@ -868,7 +884,10 @@ int cmd_launch(const LaunchOptions& opt) {
         return 1;
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        ResetEvent(ready_ev);
+        CloseHandle(ready_ev);
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][stage=Stage0] Stage0Ready event collision (" << wide_to_utf8(ready_event_name) << ")\n";
+        return 1;
     }
 
     std::vector<std::pair<std::wstring, std::wstring>> env_ov = {

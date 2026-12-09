@@ -212,6 +212,10 @@ void test_ipc_server() {
     EXPECT_TRUE(srv.start(pipe_name));
     Sleep(50);
 
+    // Duplicate pipe name must fail closed at kernel level (FILE_FLAG_FIRST_PIPE_INSTANCE)
+    fc::ipc::PipeServer dup_srv;
+    EXPECT_TRUE(!dup_srv.start(pipe_name));
+
     // Client 1: valid ping
     std::string resp;
     EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe_name, R"({"jsonrpc":"2.0","id":7,"method":"ping","params":{}})", resp));

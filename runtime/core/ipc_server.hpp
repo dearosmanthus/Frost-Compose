@@ -94,7 +94,8 @@ private:
 
     std::wstring pipe_name_;
     std::atomic<bool> running_{false};
-    void* stop_event_ = nullptr; // Win32 HANDLE
+    void* stop_event_ = nullptr;   // Win32 HANDLE
+    void* initial_pipe_ = nullptr; // Win32 HANDLE created synchronously in start()
     std::thread worker_;
 
     mutable std::mutex mu_;
