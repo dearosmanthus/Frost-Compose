@@ -105,3 +105,40 @@
   - **`spawnInfo + 0x29`：`isFrontend`**（**必须检测**！当 `isFrontend != 0` 时说明正在启动主菜单本地服，Hook 必须直接放行，避免把 Frontend 劫持到 UDP 上）；
   - `startParams + 0x08`：传入的 `ISocketManager*`。若为空或仍指向 `MemorySocketManager`，服务端不会绑定真实 UDP；将其替换为真实 UDP `ISocketManager*`，并在 `[server + 0x190] == 0` 时同步登记所有权（`Server::~Server` 会自动调 `destroy()` 析构，无内存泄漏亦无重复释放）。
 - 关卡模式注入：`Client::startLocalServer`（`0x145D5FD91`）会自动读取 `GameSettings.DefaultLayerInclusion`（`[GameSettings + 0x98]`，如 `"GameMode=Conquest0"`）并调用 `LevelSetup::setInclusionOptions`（`0x140AE3970`）。
+
+---
+
+## 4. `ServerGameContext`、消息总线与零售端存活/裁剪边界（2026-12-09 实测）
+
+### 4.1 服务端根上下文与 `MessageManager` 无绕过直派发（2026-12-09 双开实证）
+- **`ClientGameContext::s_context`**：全局指针 `0x1437F7758`（`+0x10` 共享 `MessageManager*`、`+0x30 ClientLevel*`、`+0x68 ClientPlayerManager*`）。
+- **`ServerGameContext::s_context`**：全局指针 `0x1439C92E0`（`+0x10 MessageManager*`、`+0x30 ServerLevel*`、`+0x68 ServerPlayerManager*`、`+0x70 ServerPeer*`；注意纯远端客户端 `State 14` 关停本地 Frontend 后该指针为 `0`，判 Frontend 不可将空关卡名视作 Frontend）。
+- **`MessageManager::dispatchMessage`（`0x1402F8E00 -> 0x144618520 -> 0x144618260`）返回地址校验与合规直派发**：
+  - `0x144618520` 与 `0x144618260` 均会经 `0x140B4BCD0` 校验调用方返回地址是否位于主模块内，外部 DLL 直接调用会被静默丢弃。
+  - **合规零绕过解法**：直接在安全引擎线程遍历 `MessageManager + 0x88`（`head`）/ `+0x98`（`root`）类别 RB-Tree（键为有符号 `int32_t` `category` 于节点 `+0x20`，监听器 RB-Tree 位于 `+0x30`，调用原生 `rb_tree_increment` `0x1402F5AB0` 步进，并按 `+0x10` 维护消息原子引用计数，逐项调用 `listener->onMessage(msg)`），全程不修补 `0x140B4BCD0`。
+
+### 4.2 不断连切图 / 跨模式切换（`ServerLoadLevelMessage`，双开实机 PASS）
+- `fb::Server` 在 `0x14628DBF0` 拦截 `category == 0xC6E40BA0 ("Server")` 后进入 **`fb::Server::onServerMessage`（`0x140D19D60`）**，原生处理 **`ServerLoadLevelMessage`（`cat=0xC6E40BA0, type=0xF8429A0E`，构造器 `0x14BBD7F00`，`+0x30` 为目标 `LevelSetup`）**。
+- **关键实测细节**：
+  - `LevelSetup` 不可在栈上零初始化后直接传入 `LevelSetup::clear`（`+0x28` 需要 Frostbite 合法空数组哨兵），须基于引擎已构造的 `client + 0x3D0`（`0x38` 字节）调用 `LevelSetup::clear` → `fb::String::assign` → `LevelSetup::setInclusionOptions`（`0x145B8E600`）后拷贝至 `msg + 0x30`；
+  - `ServerLoadLevelMessage` 监听器挂接在 `ClientGameContext + 0x10` 共享 `MessageManager`（实测 `listeners = 16`）；派发后 Host 与已连接远端 Client 均自动经历 `12 -> 13 -> 6 -> 7 -> 8 -> 9 -> 10 -> 11 -> 12`，**`MP_Amiens / Conquest0 -> MP_Forest / Rush0` 跨模式切图双开实测 PASS，远端客户端零断连、零重连（`join_triggers_fired = 1`）**。
+
+### 4.3 远端客户端安全退房（`ClientNetwork::disconnect`）
+- 对**房主（存在本地 `fb::Server`，`client + 0x110 != 0`）**：`Stop` 走 `Client::prepareTransition` → `fb::Main::requestStopServer` → 恢复 `client + 0x3D0 = "Levels/Frontend/Frontend"`、`+0x465 = 1, +0x466 = 0, +0x45C = 1` → `requestStateChange(5)`（`[13 -> 5]`）。
+- 对**远端客户端（`client + 0x110 == 0` 或 `serverMode == 3`）**：**严禁直接调用 `Client::prepareTransition`（`0x145D021B0 -> 0x145D01ED0`）**——当 `client + 0x110 == 0` 时 `Client::destroyNetwork` 会额外销毁 `[client + 0xC8]` 与 `[client + 0x130]`，导致后续重连本地 Frontend 在 `state=6` 挂死并触发 `0x146986195`（`[rcx+0x7060]`）空指针崩溃。
+- **正解**：直接调用 `ClientNetwork::disconnect(cnet, 0)`（`0x140C51090`，可由 `prepareTransition -> destroyNetwork` 动态派生）并继续执行原始 `Client::updateState`，由引擎自身状态机关闭 UDP 并平滑退回 `Levels/Frontend/Frontend`（`mode=idle, active_sockets=0`，双开被踢/封禁实测 PASS）。
+
+### 4.4 零售客户端裁剪边界（管理 / 解锁 / 玩家名）
+- **原版局内 Admin UI 与专服管理消息**：
+  - BF1 官方局内 Admin 菜单完全由 `Blaze::Rsp::*` / `PresenceRsp*` / Sparta 驱动，离线态无本地 Frostbite Admin UI 控件；
+  - `ServerMapSequencerSwitchingLevelsMessage`（`0x2F39C42D`）、`ServerGameManagerKickPlayerMessage`（`0x016BC38F`）、`ServerAdminBanPlayerMessage`（`0x1896A9FA`）、`ServerGameAdministrationMovePlayerRequestedMessage`（`0x4848DE79`）在零售 `BF1OFFLINE.exe` 中仅保留 RTTI 构造器，运行时处理器已被裁剪（0 命中）。
+- **零售端真正存活的管理与解锁原语**：
+  - 换边：`ServerPlayerSwitchTeamMessage`（`cat=0xF3C93DD3, type=0xDAC6CEB7`，15 处活体处理器）；
+  - 管理员喊话：`UINetworkAdminYellMessage`（`cat=0x89062F07, type=0x9D10817F`，默认实例 `0x143A1BDC0`，双开实测直派发命中 `listeners = 1`）；
+  - 踢人 / 封禁：Sidecar 控制面通知远端客户端触发 `ClientNetwork::disconnect(cnet, 0)` + 房主本地 `AdminManager` 封禁表拒入 + 非回环 IPv4 UDP 封堵；
+  - **全解锁四层闭环（实机人工全兵种/武器/载具验收 PASS）**：`SyncedBFSettings.AllUnlocksUnlocked (+0xD8)`、`BFSettings.DisableIgnoreAllUnlocked (+0x2B)`、`ServerSettings.UnlockResolver (+0x145)` 在零售端均无解锁判定读取；离线全解锁必须由四层可逆原语共同完成：
+    1. **瞬时 `ServerSettings.IsRanked (+0x144)` 保护（禁止全局置 `false`！）**：`ServerSettings.IsRanked` 默认 `true`，会在 `ServerUnlockSystem::updatePlayer`（`0x148066770`）中硬跳过 `All` 分支；但**若全局置 `false`**，开服时 `ServerPlayerStatsManager` 会跳过玩家统计槽位分配，导致玩家部署触发 `ServerPlayerRespawnMessage`（`0xC935A574`）时在 `ServerMissionSystem::onPlayerRespawn`（`0x14150264A`）解引用空指针崩溃。正确做法是保持全局 `IsRanked = true`，仅 Hook `ServerUnlockSystem::updatePlayer` 在调用瞬间置 `false` 并于返回后立即恢复；
+    2. **`EntitlementChecker::hasEntitlement`（`0x14157C430 -> 0x147A786B0`）**：`ServerUnlockSystem` 的 `All` 分支仍对 1,091 个 EA 权益标签（覆盖 1,202 / 2,767 项等级/战争债券/DLC 武器）调用该方法；Hook 在 `Hosting && all_unlocks` 时返回 `1`；
+    3. **`ServerUnlockSystem::addPlayer`（`0x148062180`）→ `updatePlayer`（`0x148066770`）+ `ServerUnlockSystemSetupMessage(All)`（`cat=0x5DA10995, type=0xD43CFE59`, `0=All`）**：离线 `Backend_Local` 下 Blaze 从不派发 `ServerPlayerStatsLoadedMessage`，导致 `updatePlayer` 永不执行；Hook `addPlayer` 在原始调用后置 `[usys+0xECB0]=0` 并同步补调 `updatePlayer`，实测 `PlayerUnlockEntry` 与 `ServerPlayer+0x1CD8` 点亮 **2,765 / 2,767** 位（仅余 2 个 `hidden=1` 内部项）并经 `ServerPlayer::setUnlocks` 同步至客户端 `ClientPlayer+0x1D00`；
+    4. **`ClientPersistence::findAssignmentForUnlock`（`0x147EE82D0`）**：即使全位图已点亮，客户端装备 UI 仍单独通过该函数（全程序仅 `hasWeaponAssignment` `0x147EECCA0` 与 `ClientAssignmentInfoEntity::update` `0x147EEFBAA` 两处调用）对分组 `5 / 0xC` 的任务/挑战武器显示 `0%` 锁；Hook 在 `(Hosting && all_unlocks) || Joining` 时返回 `nullptr` 解除任务 UI 门禁（`all_unlocks=false` 时完全保留 `ClientPlayer::isUnlockUnlocked` 原生位图校验）。
+  - **离线玩家名实测备注**：`Backend_Local` 下即便同步写入 `BFClientSettings.PlayerName (+0x28)`，`ClientPlayer + 0x40` 仍显示 Windows 计算机名（如 `DEA-PC`），而 `fcbase-lan` 的 Sidecar / `AdminManager` 层完整保留并追踪用户配置的 `FC_LSX_PLAYER_NAME` / `FC_LSX_PERSONA_ID`（如 `HostAlpha` / `ClientBeta`）。

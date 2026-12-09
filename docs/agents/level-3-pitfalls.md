@@ -81,3 +81,13 @@
 - **Symptom**: During same-machine dual-open, the second `BF1OFFLINE.exe` completes LSX handshake and unpacks, then exits silently before creating its window.
 - **Root Cause**: Frostbite 3 BF1 enforces single-instance execution via a named kernel mutant `Global\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex`.
 - **Fix / Rule**: In Stage 0 (`OfflineBootstrap`), hook `kernelbase!CreateMutexExW` via `InlineHookManager` and suffix names containing `_Instance_Mutex` with `_<instance_id>` so each launched instance has its own isolated mutex without modifying the binary.
+
+## 17. Calling `Client::prepareTransition` on a pure remote LAN client (`client+0x110 == NULL`) crashes at `0x146986195`
+- **Symptom**: Disconnecting a remote joined client (`serverMode == 3`) via `Client::prepareTransition` hangs returning to Frontend at `state=6` and crashes with null-`this` access at `0x146986195` (`cmp byte ptr [rcx+0x7060], 0`).
+- **Root Cause**: When `client+0x110 == NULL` (no local `fb::Server`), `Client::prepareTransition -> Client::destroyNetwork` (`0x145D01ED0`) destroys `[client+0xC8]` and `[client+0x130]`, corrupting the subsequent Frontend local-server transition.
+- **Fix / Rule**: For pure remote clients (`serverMode == 3` or `client+0x110 == NULL`), call `ClientNetwork::disconnect(cnet, 0)` (`0x140C51090`, dynamically derived from `destroyNetwork`) directly and let Frostbite's native `Client::updateState` return cleanly to Frontend.
+
+## 18. Clearing `ServerSettings.IsRanked` globally for offline All-Unlocks crashes on player respawn (`0x14150264A`)
+- **Symptom**: Setting `ServerSettings.IsRanked (+0x144) = false` globally before `Server::start` unlocks weapons in the Customize menu, yet `BF1OFFLINE.exe` crashes (`0xC0000005` at `0x14150264A`) ~19s into a match or immediately upon player spawn.
+- **Root Cause**: With `IsRanked == false` during server startup, `ServerPlayerStatsManager` skips allocating `playerStats[playerId]`, while `ServerMissionSystem::onPlayerRespawn` (`0x1415025E0`, triggered by `ServerPlayerRespawnMessage` `0xC935A574`) unconditionally dereferences `playerStats[playerId] + 0x18`.
+- **Fix / Rule**: Keep `ServerSettings.IsRanked = true` globally; hook `ServerUnlockSystem::updatePlayer` (`0x148066770`) and toggle `IsRanked = false` strictly around the instantaneous `orig(usys, player)` call, restoring `IsRanked = true` immediately on return.
