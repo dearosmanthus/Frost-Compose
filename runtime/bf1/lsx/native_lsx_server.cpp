@@ -218,15 +218,28 @@ bool load_dpapi_ea_credentials(
     if (path.empty()) return false;
 
     std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-    if (!ifs.is_open()) return false;
+    if (!ifs.is_open()) {
+        fc::log::warn("lsx", "DPAPI EA auth file open failed", {
+            {"path_len", std::to_string(path.size())}
+        });
+        return false;
+    }
     std::vector<uint8_t> cipher((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (cipher.empty() || cipher.size() > 64u * 1024u) return false;
+    if (cipher.empty() || cipher.size() > 64u * 1024u) {
+        fc::log::warn("lsx", "DPAPI EA auth file invalid size", {
+            {"size", std::to_string(cipher.size())}
+        });
+        return false;
+    }
 
     DATA_BLOB in_blob{};
     in_blob.cbData = static_cast<DWORD>(cipher.size());
     in_blob.pbData = cipher.data();
     DATA_BLOB out_blob{};
     if (!CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        fc::log::warn("lsx", "CryptUnprotectData failed on EA auth blob", {
+            {"win32_err", std::to_string(GetLastError())}
+        });
         return false;
     }
 
@@ -240,7 +253,14 @@ bool load_dpapi_ea_credentials(
     const bool ok_e = fc::json::extract_string_param(plain, "email", out_email);
     const bool ok_p = fc::json::extract_string_param(plain, "password", out_password);
     if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
-    return ok_e && ok_p && !out_email.empty() && !out_password.empty();
+    if (!ok_e || !ok_p || out_email.empty() || out_password.empty()) {
+        fc::log::warn("lsx", "DPAPI EA auth JSON missing email or password", {
+            {"ok_e", ok_e ? "true" : "false"},
+            {"ok_p", ok_p ? "true" : "false"}
+        });
+        return false;
+    }
+    return true;
 }
 
 bool save_cached_license_token(
@@ -609,6 +629,7 @@ void NativeLsxServer::accept_loop() {
         connections_accepted_.fetch_add(1u, std::memory_order_relaxed);
 
         const uintptr_t raw = static_cast<uintptr_t>(client);
+        fc::log::info("lsx", "accepted LSX client socket");
         register_client_socket(raw);
         std::lock_guard<std::mutex> lk(clients_mtx_);
         client_threads_.emplace_back(&NativeLsxServer::handle_client, this, raw);
@@ -684,6 +705,9 @@ void NativeLsxServer::handle_client(uintptr_t client_sock_raw) {
         }
 
         requests_handled_.fetch_add(1u, std::memory_order_relaxed);
+        fc::log::info("lsx", "LSX request received", {
+            {"snippet", request_xml.substr(0, 120)}
+        });
         const std::string response_xml = build_response_xml(request_xml);
         if (response_xml.empty()) continue;
 
@@ -790,6 +814,10 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             } else {
                 if (!ea_password.empty()) SecureZeroMemory(ea_password.data(), ea_password.size());
                 if (!ea_email.empty()) SecureZeroMemory(ea_email.data(), ea_email.size());
+                fc::log::warn("lsx", "RequestLicense skipped online acquisition", {
+                    {"has_creds", has_creds ? "true" : "false"},
+                    {"req_ticket_empty", req_ticket.empty() ? "true" : "false"}
+                });
             }
         }
 
@@ -864,6 +892,9 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
     }
 
     if (request_xml.find("<QueryEntitlements") != std::string::npos) {
+        fc::log::info("lsx", "QueryEntitlements request", {
+            {"xml", request_xml}
+        });
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<QueryEntitlementsResponse />"

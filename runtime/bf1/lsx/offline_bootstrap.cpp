@@ -309,15 +309,16 @@ bool OfflineBootstrap::start_stage0(
     }
 
     // 3. Install OriginRegistryVirtualizer (in-process HKLM\SOFTWARE\Wow6432Node\Origin\ClientPath)
-    if (!install_sys_hook(L"advapi32.dll", "RegOpenKeyExW",
+    // Hook kernelbase.dll directly because advapi32 stubs forward there on Windows 10/11.
+    if (!install_sys_hook(L"kernelbase.dll", "RegOpenKeyExW",
                           reinterpret_cast<void*>(&detour_reg_open_key_ex_w),
                           reinterpret_cast<void**>(&g_orig_reg_open),
                           hook_reg_open_, hook_err) ||
-        !install_sys_hook(L"advapi32.dll", "RegQueryValueExW",
+        !install_sys_hook(L"kernelbase.dll", "RegQueryValueExW",
                           reinterpret_cast<void*>(&detour_reg_query_value_ex_w),
                           reinterpret_cast<void**>(&g_orig_reg_query),
                           hook_reg_query_, hook_err) ||
-        !install_sys_hook(L"advapi32.dll", "RegCloseKey",
+        !install_sys_hook(L"kernelbase.dll", "RegCloseKey",
                           reinterpret_cast<void*>(&detour_reg_close_key),
                           reinterpret_cast<void**>(&g_orig_reg_close),
                           hook_reg_close_, hook_err)) {
