@@ -214,7 +214,7 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         out.network_tier = fc::conflict::NetworkTier::GameplayShared;
         out.diagnostic_kind = "outdated_mod";
         out.reason = "mod.json schema_version=" + std::to_string(mod.schema_version) +
-                     " is outdated; Frost Compose v0.2 requires schema_version=" +
+                     " is unsupported; current Frost Compose requires schema_version=" +
                      std::to_string(fc::conflict::kRequiredManifestSchemaVersion);
         return out;
     }

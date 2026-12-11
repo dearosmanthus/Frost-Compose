@@ -7,11 +7,11 @@
 ## 1. Repository Layout & Strict Dependency DAG
 
 ```text
-launcher/       -> depends on Windows API + runtime/core/conflict_solver & mod_audit (CREATE_SUSPENDED Stage 0 barrier, Datapack v2 pre-launch SHA-256 check, NTFS junctions; never links bf1 internals)
+launcher/       -> depends on Windows API + runtime/core/conflict_solver & mod_audit (CREATE_SUSPENDED Stage 0 barrier, Datapack pre-launch SHA-256 check, NTFS junctions; never links bf1 internals)
 runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs; owns HookHub, InlineHookManager, ResourceRegistry, ConflictSolver, ModAudit)
 runtime/bf1/    -> depends on runtime/core/ (BF1-specific lsx, typeinfo, settings, world, camera, factory, assets)
 runtime/sdk/    -> pure C11/C ABI headers (fc_sdk.h v3); zero C++ STL, zero internal core/bf1 headers
-app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC, official Datapack v2 trusted catalog & mod.json v3 manifests (zero csproj references to mods/)
+app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC, trusted Datapack catalog & mod.json v3 manifests (zero csproj references to mods/)
 mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .fcmod zip); depends ONLY on runtime/sdk/ & FrostCompose.ModUI.Contracts; NEVER committed to core repo
 ```
 
@@ -49,7 +49,7 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 
 ### 2.4 Named Pipe IPC (`\\.\pipe\FrostCompose` / Instance-Isolated `FC_IPC_PIPE`)
 - Framing: 4-byte little-endian unsigned length prefix + UTF-8 JSON-RPC 2.0 payload (cap max message size at 4 MiB).
-- **Instance Isolation (`v0.2`)**: Each launched instance receives a unique `FC_INSTANCE_ID` and optional `FC_IPC_PIPE` (defaulting to `\\.\pipe\FrostCompose` for single-instance mode, or `\\.\pipe\FrostCompose_<instance_id>` for multi-instance / dual-open LAN) plus an isolated `Local\FC_Stage0Ready_<instance_id>` sync event.
+- **Instance Isolation**: Each launched instance receives a unique `FC_INSTANCE_ID` and optional `FC_IPC_PIPE` (defaulting to `\\.\pipe\FrostCompose` for single-instance mode, or `\\.\pipe\FrostCompose_<instance_id>` for multi-instance / dual-open LAN) plus an isolated `Local\FC_Stage0Ready_<instance_id>` sync event.
 - Threading invariant:
   - Pipe I/O runs exclusively on a dedicated background worker thread.
   - Commands that touch Frostbite engine state (`GameWorld`, `EntityIterator`, `PhysicsRayQuery`, `RenderView`) **must** enqueue into a thread-safe command queue drained on a known safe engine tick/render hook, then return serialized snapshots to the I/O thread.
@@ -60,15 +60,15 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 
 ## 3. BF1 Engine Layer Contracts (`runtime/bf1/`)
 
-0. **`lsx/` (White-Box Offline Platform & Stage 0 Bootstrap — v0.2)**
+0. **`lsx/` (White-Box Offline Platform & Stage 0 Bootstrap)**
    - Owns `lsx_crypto` (Windows CNG AES-128-ECB + PKCS#7 & OriginSDK v3 LCG session key derivation), `NativeLsxServer` (dynamic `127.0.0.1:0` TCP server with configurable `PlayerName`/`PersonaId`/`UserId` and private local license cache `%LOCALAPPDATA%\FrostCompose\licenses\1026023.lic`), and `OfflineBootstrap` (`ws2_32!connect` loopback redirection + `OriginRegistryVirtualizer` for `SOFTWARE\Wow6432Node\Origin\ClientPath` via `InlineHookManager`).
-   - Runs synchronously in Stage 0 before `fc_launcher` calls `ResumeThread(pi.hThread)`; paired official `dbdata.dll` resolves natively from the same Datapack v2 directory without `LoadLibraryExW` interception.
+   - Runs synchronously in Stage 0 before `fc_launcher` calls `ResumeThread(pi.hThread)`; paired official `dbdata.dll` resolves natively from the same isolated Datapack directory without `LoadLibraryExW` interception.
    - Replaces `2042LSX.dll` and `_FUCK_EA_App.reg` completely; `cap:bf1.bootstrap.relaunch` is retired.
 1. **`typeinfo/` (RTTI Foundation)**
    - Discovers `FirstTypeInfo` via AOB scan, walks the linked list once on attach, and builds an immutable lookup table (`name -> TypeInfo*`, `class_id -> ClassInfo*`).
    - Exposes read-only reflection views (`FcTypeInfoView`, `FcFieldInfoView`) to mods via `FcHostApi::find_type_info` / `find_type_field`.
    - Supports dumping the full catalog to JSON for offline inspection and regression diffs.
-2. **`settings/` (Generic `SettingsManager` Reflection Service — v0.2)**
+1. **`settings/` (Generic `SettingsManager` Reflection Service)**
    - Discovers `g_SettingsManager` via unique AOB (`SettingsManager_GetSettings`) and safely traverses its SEH-guarded `TypeInfo* -> SystemSettings*` hash map (`+0xA8`) without invoking internal game functions.
    - Exposes generic `get_settings_object` (C ABI v3) and read-only IPC diagnostics `list_settings` / `inspect_settings` (zero mod-specific logic).
 2. **`world/` (Entity & Physics Observation)**
@@ -94,12 +94,12 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
 
 - Pure C11 compatible (`#ifdef __cplusplus extern "C" { #endif`).
 - Every exported table and struct begins with `uint32_t struct_size;` and `uint32_t abi_version;`.
-- **Strict Major Contract Policy (v0.2)**: `FC_SDK_ABI_VERSION = 3u` and `mod.json` `schema_version = 3` are strictly enforced without unbounded legacy fallback; outdated manifests fail closed as `OutdatedMod` before loading, and contradictory `network` declarations fail closed as `AuditBlocked` (`ManifestAuditViolation`).
+- **Strict Major Contract Policy**: `FC_SDK_ABI_VERSION = 3u` and `mod.json` `schema_version = 3` are strictly enforced without unbounded legacy fallback; outdated manifests fail closed as `OutdatedMod` before loading, and contradictory `network` declarations fail closed as `AuditBlocked` (`ManifestAuditViolation`).
 - **v3 Generic Platform Primitives**: `register_ipc_handler` / `unregister_ipc_handler`, `get_loaded_mods_manifest` (objective `FcNetworkTier` + deterministic SHA-256 `package_sha256` / `gameplay_config_sha256`), `find_type_info` / `find_type_field`, `get_settings_object`, and `enqueue_engine_task`.
 - All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`, `FcConflictInfo`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
 - Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes, including `FC_ERR_CONFLICT = -9`).
 - External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` in **deterministic topological order** (never filesystem alphabetical order). On shutdown, `fc_mod_shutdown()` runs in reverse load order before engine hooks drain and before `FreeLibrary()`.
-- **Startup Synchronous Claim & Probe-then-Claim Contract (v2)**:
+- **Startup Synchronous Claim & Probe-then-Claim Contract**:
   - Mods must claim all logical resources / hooks synchronously inside `fc_mod_init()` via `claim_resource` / `hook_inline` (even if a late native hook attaches once a delayed DLL like `JavaScriptCore.dll` loads, its logical resource key must be claimed during `fc_mod_init()`).
   - Mods adapting to another mod may probe via `is_mod_enabled` / `is_resource_claimed` during `fc_mod_init()`, claim only non-conflicting resources, and report `partial` state explicitly via `set_mod_runtime_state`.
 

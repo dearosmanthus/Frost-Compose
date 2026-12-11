@@ -70,7 +70,7 @@
 ## 14. `BF1OFFLINE.exe` exits with `0x186A1` or `"Battlefield 1 failed to start"` when launched outside `<game_dir>`
 - **Symptom**: Running `BF1OFFLINE.exe` from an isolated `datapack/` directory with `CWD = <game_dir>` immediately exits with `0x186A1` (`100001`), or fails at `Data\layout.toc` / `Data\initfs_Win32`.
 - **Root Cause**: Both `Core\Activation64.dll` (spawning `<exe_dir>\Core\ActivationUI.exe /SMOID=...`) and Frostbite 3 asset loading (`\\?\<exe_dir>\Data\layout.toc`, `Patch\layout.toc`) resolve relative to `GetModuleFileNameW(NULL)` (`<exe_dir>`), NOT `CWD`.
-- **Fix / Rule**: Keep `BF1OFFLINE.exe` and paired official `dbdata.dll` together in the verified Datapack v2 directory (so Windows natively resolves `dbdata.dll` from `<exe_dir>` with zero `LoadLibraryExW` hook), create 3 non-elevated zero-copy NTFS directory junctions (`Core`, `Data`, `Patch` -> `<game_dir>`), and set `CWD = <game_dir>`. Always remove junctions via `RemoveDirectoryW` (never recursive delete).
+- **Fix / Rule**: Keep `BF1OFFLINE.exe` and paired official `dbdata.dll` together in the verified isolated Datapack directory (so Windows natively resolves `dbdata.dll` from `<exe_dir>` without hooking `LoadLibraryExW`), create 3 non-elevated NTFS directory junctions (`Core`, `Data`, `Patch` -> `<game_dir>`), and set `CWD = <game_dir>`. Always remove junctions via `RemoveDirectoryW` (never recursive delete).
 
 ## 15. Origin LSX v3 uses NUL-terminated AES-128-ECB/PKCS#7 hex frames (not 4-byte length prefix)
 - **Symptom**: Treating Origin LSX TCP frames as 4-byte length-prefixed XML or plaintext after handshake causes immediate disconnect or protocol stall in `dbdata.dll`.

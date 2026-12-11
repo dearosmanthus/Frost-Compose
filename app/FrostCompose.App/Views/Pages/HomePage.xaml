@@ -230,7 +230,7 @@
                             <Border Style="{StaticResource HelpQuestionBadge}"
                                     Margin="8,0,0,0"
                                     VerticalAlignment="Center"
-                                    ToolTip="您的账号信息将始终保持在本地游戏目录，不会上传或发送到任何外部服务器。">
+                                    ToolTip="账号与偏好仅保存在本地配置目录中。">
                                 <TextBlock Text="?"
                                            FontFamily="{StaticResource FontUi}"
                                            FontSize="11"

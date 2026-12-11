@@ -50,7 +50,7 @@ public sealed class ModPackageItem
 
     public string StatusBadge => LifecycleState switch
     {
-        ModLifecycleState.OutdatedMod => "⚠ 版本过旧 (需升级 v0.2)",
+        ModLifecycleState.OutdatedMod => "⚠ 版本过旧 (需升级清单)",
         ModLifecycleState.AuditBlocked => "⛔ 清单审计未通过",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让 ({YieldedToModId})",
         ModLifecycleState.ConflictBlocked => "⛔ 依赖/冲突阻断",
@@ -67,7 +67,7 @@ public sealed class ModPackageItem
 
     public string CleanStatusLabel => LifecycleState switch
     {
-        ModLifecycleState.OutdatedMod => "版本过旧 · 需升级至 v0.2",
+        ModLifecycleState.OutdatedMod => "版本过旧 · 需升级清单格式",
         ModLifecycleState.AuditBlocked => "清单审计未通过",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让给 {YieldedToModId}",
         ModLifecycleState.ConflictBlocked => "依赖或冲突阻断",

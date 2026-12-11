@@ -177,6 +177,27 @@ public sealed class LauncherService
         return "";
     }
 
+    public static string BuildLaunchArguments(
+        string exePath,
+        string runtimeDllPath,
+        string args = "",
+        bool forceLaunch = false,
+        string gameAssetsDir = "",
+        string playerName = "",
+        bool devMode = false,
+        string expectExeSha256 = "",
+        string expectDbdataSha256 = "")
+    {
+        string assetsArg = string.IsNullOrWhiteSpace(gameAssetsDir) ? "" : $" --game-assets-dir \"{gameAssetsDir}\"";
+        string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
+        string playerArg = string.IsNullOrWhiteSpace(playerName) ? "" : $" --player-name \"{playerName}\"";
+        string expectExeArg = string.IsNullOrWhiteSpace(expectExeSha256) ? "" : $" --expect-exe-sha256 {expectExeSha256.Trim()}";
+        string expectDbArg = string.IsNullOrWhiteSpace(expectDbdataSha256) ? "" : $" --expect-dbdata-sha256 {expectDbdataSha256.Trim()}";
+        string forceFlag = forceLaunch ? " --force-launch" : "";
+        string devFlag = devMode ? " --dev-mode" : "";
+        return $"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg} --dll \"{runtimeDllPath}\"{expectExeArg}{expectDbArg}{forceFlag}{devFlag}";
+    }
+
     public Task<LauncherExecResult> LaunchAndInjectAsync(
         string exePath,
         string args = "",
@@ -185,15 +206,16 @@ public sealed class LauncherService
         bool forceLaunch = false,
         string gameAssetsDir = "",
         string playerName = "",
+        bool devMode = false,
+        string expectExeSha256 = "",
+        string expectDbdataSha256 = "",
         CancellationToken ct = default)
     {
-        string assetsArg = string.IsNullOrWhiteSpace(gameAssetsDir) ? "" : $" --game-assets-dir \"{gameAssetsDir}\"";
-        string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
-        string playerArg = string.IsNullOrWhiteSpace(playerName) ? "" : $" --player-name \"{playerName}\"";
-        string forceFlag = forceLaunch ? " --force-launch" : "";
         _ = delayMs;
         _ = earlyInject;
-        return RunLauncherAsync($"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg} --dll \"{RuntimeDllPath}\"{forceFlag}", ct);
+        return RunLauncherAsync(
+            BuildLaunchArguments(exePath, RuntimeDllPath, args, forceLaunch, gameAssetsDir, playerName, devMode, expectExeSha256, expectDbdataSha256),
+            ct);
     }
 
     public long GetRuntimeLogFileSize()

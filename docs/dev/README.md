@@ -19,7 +19,7 @@ docs/dev/
 ├── ipc-reference.md                           # Named Pipe (\\.\pipe\FrostCompose) JSON-RPC 2.0 参考
 ├── analyze/                                   # BF1 (Frostbite 3) 实证逆向分析与底层机制速查
 │   ├── README.md                              # 基线指纹、文档导航与通用开发避坑纪律
-│   ├── 01-offline-bootstrap-and-lsx.md        # Datapack v2 布局、三段启动时序与 Origin LSX v3 协议
+│   ├── 01-offline-bootstrap-and-lsx.md        # 离线数据包布局、三段启动时序与 Origin LSX v3 协议
 │   ├── 02-engine-reflection-and-settings.md   # TypeInfo/SettingsManager 反射、核心设置与 CString 红线
 │   ├── 03-client-state-machine-and-server-lifecycle.md # Client 状态机、建房/直连序列与服务端生命周期
 │   └── 04-udp-socket-abi-and-ghost-bitstream.md        # MSVC x64 UDP Socket 虚表 ABI 与 Ghost 比特流约束
@@ -52,8 +52,8 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 
 ```text
 <mod-id>.fcmod  （标准 Zip 归档，解压至 mods/<mod-id>/）
-├── mod.json                    # [必需] 唯一清单与冲突契约（v2）
-├── config.json                 # [可选] 持久化配置（升级安装时保留用户本地文件，不覆盖）
+├── mod.json                    # [必需] 唯一清单与冲突契约（schema_version = 3）
+├── config.json                 # [可选] 持久化配置（升级安装时保留用户本地文件）
 ├── <my_mod>.dll                # [载荷 1: Code]   原生 x64 C-ABI 动态库
 ├── rules/*.json                # [载荷 2: Rules]  零代码世界/资产规则
 ├── assets/...                  # [载荷 3: Assets] 原生资产覆盖载荷（与 mod.json assets[] 绑定）

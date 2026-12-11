@@ -1,6 +1,6 @@
 # Frost Compose 模组与插件开发指南
 
-> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` v2 契约、C11 ABI (`fc_sdk.h` v2)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。  
+> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` 清单契约、C11 ABI (`fc_sdk.h`)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。  
 > **分章节详细文档与配套源码级 API 已整理至 [`docs/dev/`](./dev/README.md)**（含可直接复制使用的 `fc_sdk.h` 与 `FrostCompose.ModUI.Contracts`）。
 
 ---
@@ -24,7 +24,7 @@
 
 ```text
 my-mod.fcmod (或 mods/my-mod/)
-├── mod.json                             # 必需：模组清单、能力与冲突契约（v2）
+├── mod.json                             # 必需：模组清单、能力与冲突契约
 ├── my_mod.dll                           # 可选（代码模组必需）：x64 C-ABI 动态库
 ├── config.json                          # 可选：用户运行时配置文件（升级安装时自动保留）
 ├── rules/                               # 可选：声明式世界/资产规则（随清单自动加载）
@@ -36,11 +36,11 @@ my-mod.fcmod (或 mods/my-mod/)
     └── FrostCompose.Mod.MyMod.UI.deps.json
 ```
 
-> **升级配置保留策略**：若包内包含与 `mod.json` 中 `config_file` 字段（默认为 `config.json`）同路径的默认配置文件，而目标 `mods/<id>/` 下该文件已存在，控制台在升级覆盖 `.fcmod` 时会**保留用户本地配置**而不覆盖。
+> **升级配置保留策略**：若包内包含与 `mod.json` 中 `config_file` 字段（默认为 `config.json`）同路径的默认配置文件，且目标 `mods/<id>/` 下该文件已存在，控制台升级覆盖 `.fcmod` 时会保留用户本地配置。
 
 ---
 
-## 3. `mod.json` v2 清单与冲突契约
+## 3. `mod.json` 清单与冲突契约
 
 所有字段定义对齐 `app/FrostCompose.ModUI.Contracts/ModManifest.cs` 与 `runtime/core/conflict_solver.{hpp,cpp}`。
 

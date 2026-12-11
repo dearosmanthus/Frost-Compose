@@ -407,10 +407,7 @@ std::string to_lower_ascii_str(std::string s) {
     return s;
 }
 
-// Official verified EA/DICE signed BF1 Build 3779779 Datapack v2 binary digests (trusted SSOT).
-constexpr const char* kTrustedOfficialExeSha256    = "60d78c35b790751205597f717c1a42d6358ee564a859e28ee920f253e63b4383";
-constexpr const char* kTrustedOfficialDbdataSha256 = "80366388cacaa3ae59bcfae36ea47bed8e74dd0c814fb016136d7ceab5bd7fac";
-
+// Helpers for JSON trusted datapack release lookup (no hardcoded release digests).
 bool is_valid_sha256_hex(const std::string& s) {
     if (s.size() != 64u) return false;
     for (char c : s) {
@@ -419,19 +416,100 @@ bool is_valid_sha256_hex(const std::string& s) {
     return true;
 }
 
-bool verify_datapack_v2_prelaunch(
+struct TrustedReleasePair {
+    std::string exe_sha;
+    std::string dbdata_sha;
+};
+
+std::string extract_json_string_field_in_range(
+    const std::string& raw, size_t start, size_t end, const char* field_name) {
+    const std::string needle = std::string("\"") + field_name + "\"";
+    const size_t k = raw.find(needle, start);
+    if (k == std::string::npos || k >= end) return {};
+    const size_t colon = raw.find(':', k + needle.size());
+    if (colon == std::string::npos || colon >= end) return {};
+    const size_t q1 = raw.find('"', colon + 1);
+    if (q1 == std::string::npos || q1 >= end) return {};
+    const size_t q2 = raw.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 >= end) return {};
+    return to_lower_ascii_str(raw.substr(q1 + 1, q2 - q1 - 1));
+}
+
+std::vector<TrustedReleasePair> load_trusted_release_digests(
+    const std::filesystem::path& exe_dir, std::string& out_source_path) {
+    std::vector<TrustedReleasePair> pairs;
+    wchar_t mod_buf[MAX_PATH * 4]{};
+    const DWORD mod_len = GetModuleFileNameW(nullptr, mod_buf, static_cast<DWORD>(std::size(mod_buf)));
+    const std::filesystem::path launcher_dir =
+        (mod_len > 0 && mod_len < std::size(mod_buf))
+            ? std::filesystem::path(std::wstring(mod_buf, mod_len)).parent_path()
+            : std::filesystem::current_path();
+
+    const std::vector<std::filesystem::path> candidates = {
+        launcher_dir / L".." / L"state" / L"official_datapack_releases.json",
+        launcher_dir / L"state" / L"official_datapack_releases.json",
+        exe_dir / L".." / L"state" / L"official_datapack_releases.json",
+        launcher_dir / L".." / L"official_datapack_releases.json",
+        launcher_dir / L"official_datapack_releases.json",
+    };
+
+    std::error_code ec;
+    for (const auto& cand : candidates) {
+        if (!std::filesystem::exists(cand, ec) || !std::filesystem::is_regular_file(cand, ec)) {
+            continue;
+        }
+        std::ifstream ifs(cand, std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string raw = ss.str();
+
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            const size_t obj_open = raw.find('{', pos);
+            if (obj_open == std::string::npos) break;
+            const size_t obj_close = raw.find('}', obj_open + 1);
+            if (obj_close == std::string::npos) break;
+
+            const std::string exe_sha = extract_json_string_field_in_range(raw, obj_open, obj_close, "offline_exe_sha256");
+            const std::string db_sha  = extract_json_string_field_in_range(raw, obj_open, obj_close, "offline_dbdata_sha256");
+            if (is_valid_sha256_hex(exe_sha) && is_valid_sha256_hex(db_sha)) {
+                pairs.push_back(TrustedReleasePair{exe_sha, db_sha});
+            }
+            pos = obj_close + 1;
+        }
+        if (!pairs.empty()) {
+            out_source_path = wide_to_utf8(cand.wstring());
+            return pairs;
+        }
+    }
+    return pairs;
+}
+
+bool verify_datapack_prelaunch(
     const std::filesystem::path& exe_path,
     const std::string& explicit_exe_sha,
     const std::string& explicit_dbdata_sha,
+    bool dev_mode,
     std::string& out_err) {
     const std::filesystem::path dir = exe_path.parent_path();
     const std::filesystem::path dbdata_path = dir / L"dbdata.dll";
     const std::filesystem::path manifest_path = dir / L"datapack.json";
 
-    // Fail closed: official Datapack v2 manifest MUST exist alongside BF1OFFLINE.exe.
     std::error_code ec;
+    if (!std::filesystem::exists(dbdata_path, ec)) {
+        out_err = "Paired dbdata.dll missing alongside BF1OFFLINE.exe: " + wide_to_utf8(dbdata_path.wstring());
+        return false;
+    }
+
+    if (dev_mode) {
+        std::cout << "[WARN] [DevMode] Skipping trusted datapack manifest & SHA-256 verification.\n";
+        return true;
+    }
+
+    // Fail closed: datapack.json manifest MUST exist alongside BF1OFFLINE.exe.
     if (!std::filesystem::exists(manifest_path, ec)) {
-        out_err = "Missing official Datapack v2 manifest (datapack.json) alongside BF1OFFLINE.exe";
+        out_err = "Missing offline datapack manifest (datapack.json) alongside BF1OFFLINE.exe (or pass --dev-mode)";
         return false;
     }
 
@@ -460,7 +538,7 @@ bool verify_datapack_v2_prelaunch(
     const int schema_ver = std::atoi(raw.c_str() + pos);
     if (schema_ver != 2) {
         out_err = "Unsupported datapack schema_version=" + std::to_string(schema_ver) +
-                  " (Frost Compose v0.2 requires official Datapack v2, schema_version=2)";
+                  " (required schema_version=2)";
         return false;
     }
     if (raw.find("\"fc-bf1-offline-datapack\"") == std::string::npos ||
@@ -492,23 +570,32 @@ bool verify_datapack_v2_prelaunch(
         return false;
     }
 
-    // Never trust self-reported hashes alone: manifest AND optional CLI overrides MUST match
-    // FC's trusted official Datapack v2 release digests.
-    if (manifest_exe_sha != kTrustedOfficialExeSha256 || manifest_db_sha != kTrustedOfficialDbdataSha256) {
-        out_err = "datapack.json digests do not match FC official trusted Datapack v2 release record";
-        return false;
-    }
-    if (!explicit_exe_sha.empty() && to_lower_ascii_str(explicit_exe_sha) != kTrustedOfficialExeSha256) {
-        out_err = "Requested --expect-exe-sha256 is not in FC official trusted Datapack v2 release record";
-        return false;
-    }
-    if (!explicit_dbdata_sha.empty() && to_lower_ascii_str(explicit_dbdata_sha) != kTrustedOfficialDbdataSha256) {
-        out_err = "Requested --expect-dbdata-sha256 is not in FC official trusted Datapack v2 release record";
+    // Verify manifest & optional CLI overrides against dynamically loaded trusted catalog (GitHub/local state).
+    std::string catalog_source;
+    const auto trusted_pairs = load_trusted_release_digests(dir, catalog_source);
+    if (trusted_pairs.empty()) {
+        out_err = "No trusted datapack release catalog found (state/official_datapack_releases.json); "
+                  "sync via FrostCompose or pass --dev-mode";
         return false;
     }
 
-    if (!std::filesystem::exists(dbdata_path, ec)) {
-        out_err = "Paired official dbdata.dll missing alongside BF1OFFLINE.exe: " + wide_to_utf8(dbdata_path.wstring());
+    const TrustedReleasePair* matched = nullptr;
+    for (const auto& pair : trusted_pairs) {
+        if (manifest_exe_sha == pair.exe_sha && manifest_db_sha == pair.dbdata_sha) {
+            matched = &pair;
+            break;
+        }
+    }
+    if (!matched) {
+        out_err = "datapack.json digests do not match any entry in trusted datapack release catalog (" + catalog_source + ")";
+        return false;
+    }
+    if (!explicit_exe_sha.empty() && to_lower_ascii_str(explicit_exe_sha) != matched->exe_sha) {
+        out_err = "Requested --expect-exe-sha256 does not match trusted datapack release record";
+        return false;
+    }
+    if (!explicit_dbdata_sha.empty() && to_lower_ascii_str(explicit_dbdata_sha) != matched->dbdata_sha) {
+        out_err = "Requested --expect-dbdata-sha256 does not match trusted datapack release record";
         return false;
     }
 
@@ -517,8 +604,8 @@ bool verify_datapack_v2_prelaunch(
         out_err = "Failed to hash BF1OFFLINE.exe before Stage 0";
         return false;
     }
-    if (actual_exe != kTrustedOfficialExeSha256) {
-        out_err = "BF1OFFLINE.exe SHA-256 mismatch (expected=" + std::string(kTrustedOfficialExeSha256) +
+    if (actual_exe != matched->exe_sha) {
+        out_err = "BF1OFFLINE.exe SHA-256 mismatch (expected=" + matched->exe_sha +
                   ", actual=" + actual_exe + ")";
         return false;
     }
@@ -528,8 +615,8 @@ bool verify_datapack_v2_prelaunch(
         out_err = "Failed to hash paired dbdata.dll before Stage 0";
         return false;
     }
-    if (actual_db != kTrustedOfficialDbdataSha256) {
-        out_err = "Paired dbdata.dll SHA-256 mismatch (expected=" + std::string(kTrustedOfficialDbdataSha256) +
+    if (actual_db != matched->dbdata_sha) {
+        out_err = "Paired dbdata.dll SHA-256 mismatch (expected=" + matched->dbdata_sha +
                   ", actual=" + actual_db + ")";
         return false;
     }
@@ -776,6 +863,7 @@ struct LaunchOptions {
     std::string  expect_dbdata_sha256;
     DWORD        stage0_timeout_ms = 15000;
     bool         force_launch = false;
+    bool         dev_mode = false;
 };
 
 int cmd_launch(const LaunchOptions& opt) {
@@ -797,10 +885,10 @@ int cmd_launch(const LaunchOptions& opt) {
     const std::wstring exe_name = exe_p.filename().wstring();
     const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
 
-    // Pre-launch integrity check BEFORE Stage 0: verify Datapack v2 manifest & paired dbdata.dll
+    // Pre-launch integrity check before Stage 0: verify datapack manifest & paired dbdata.dll
     if (is_bf1_offline) {
         std::string dp_err;
-        if (!verify_datapack_v2_prelaunch(exe_p, opt.expect_exe_sha256, opt.expect_dbdata_sha256, dp_err)) {
+        if (!verify_datapack_prelaunch(exe_p, opt.expect_exe_sha256, opt.expect_dbdata_sha256, opt.dev_mode, dp_err)) {
             std::cerr << "[ERROR] [Stage=PreLaunch] Offline host integrity check failed: " << dp_err << "\n";
             return 4;
         }
@@ -829,8 +917,7 @@ int cmd_launch(const LaunchOptions& opt) {
         std::cout << "[WARN] Force-launching despite unwaived semantic mod conflicts (--force-launch).\n";
     }
 
-    // Prepare M1-verified read-only NTFS junctions (Core / Data / Patch) when launching BF1OFFLINE.exe
-    // from an isolated Datapack v2 directory while keeping the vanilla game directory 100% read-only.
+    // Prepare read-only NTFS junctions (Core / Data / Patch) in isolated datapack dir.
     std::filesystem::path work_dir = exe_p.parent_path();
     if (is_bf1_offline && !opt.game_assets_dir.empty()) {
         std::filesystem::path assets_p = std::filesystem::weakly_canonical(std::filesystem::path(opt.game_assets_dir), ec);
@@ -1120,7 +1207,7 @@ void print_usage() {
               << "                     [--instance-id <id>] [--pipe <name>] [--stage0-timeout-ms <ms>]\n"
               << "                     [--player-name <name>] [--persona-id <u64>] [--user-id <u64>]\n"
               << "                     [--language <locale>] [--license-cache <path>] [--mods-dir <path>]\n"
-              << "                     [--expect-exe-sha256 <hex>] [--expect-dbdata-sha256 <hex>] [--force-launch]\n"
+              << "                     [--expect-exe-sha256 <hex>] [--expect-dbdata-sha256 <hex>] [--force-launch] [--dev-mode]\n"
               << "  fc_launcher eject  (--pid <pid> | --process <name.exe>) [--dll-name <fc_runtime.dll>] [--pipe <name>]\n"
               << "  fc_launcher ipc <method> [--params <json>] [--pipe <name>]\n"
               << "  fc_launcher fingerprint <file_path>\n";
@@ -1134,20 +1221,37 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::string cmd = argv[1];
+    bool global_dev_mode = false;
+    std::vector<std::string> args_vec;
+    args_vec.reserve(static_cast<size_t>(argc));
+    for (int i = 1; i < argc; ++i) {
+        std::string tok = argv[i];
+        if (tok == "--dev-mode" && args_vec.empty()) {
+            global_dev_mode = true;
+            continue;
+        }
+        args_vec.push_back(std::move(tok));
+    }
+    if (args_vec.empty()) {
+        print_usage();
+        return 1;
+    }
+
+    const std::string cmd = args_vec[0];
+    auto arg_count = [&]() -> int { return static_cast<int>(args_vec.size()); };
     if (cmd == "attach") {
         DWORD pid = 0;
         std::wstring proc_name;
         std::wstring dll_path = default_runtime_dll_path();
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--pid" && i + 1 < argc) {
-                pid = static_cast<DWORD>(std::stoul(argv[++i]));
-            } else if (a == "--process" && i + 1 < argc) {
-                proc_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll" && i + 1 < argc) {
-                dll_path = utf8_to_wide(argv[++i]);
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--pid" && i + 1 < arg_count()) {
+                pid = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--process" && i + 1 < arg_count()) {
+                proc_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll" && i + 1 < arg_count()) {
+                dll_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
         if (pid == 0 && !proc_name.empty()) {
@@ -1168,45 +1272,48 @@ int main(int argc, char** argv) {
     if (cmd == "launch") {
         LaunchOptions opt{};
         opt.dll_path = default_runtime_dll_path();
+        opt.dev_mode = global_dev_mode;
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--exe" && i + 1 < argc) {
-                opt.exe_path = utf8_to_wide(argv[++i]);
-            } else if (a == "--game-assets-dir" && i + 1 < argc) {
-                opt.game_assets_dir = utf8_to_wide(argv[++i]);
-            } else if (a == "--args" && i + 1 < argc) {
-                opt.extra_args = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll" && i + 1 < argc) {
-                opt.dll_path = utf8_to_wide(argv[++i]);
-            } else if (a == "--delay-ms" && i + 1 < argc) {
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--exe" && i + 1 < arg_count()) {
+                opt.exe_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--game-assets-dir" && i + 1 < arg_count()) {
+                opt.game_assets_dir = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--args" && i + 1 < arg_count()) {
+                opt.extra_args = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll" && i + 1 < arg_count()) {
+                opt.dll_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--delay-ms" && i + 1 < arg_count()) {
                 ++i; // legacy option accepted as no-op (CREATE_SUSPENDED Stage 0 barrier replaces fixed delays)
             } else if (a == "--early") {
                 // default deterministic CREATE_SUSPENDED mode
-            } else if (a == "--stage0-timeout-ms" && i + 1 < argc) {
-                opt.stage0_timeout_ms = static_cast<DWORD>(std::stoul(argv[++i]));
-            } else if (a == "--instance-id" && i + 1 < argc) {
-                opt.instance_id = utf8_to_wide(argv[++i]);
-            } else if (a == "--pipe" && i + 1 < argc) {
-                opt.pipe_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--player-name" && i + 1 < argc) {
-                opt.player_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--persona-id" && i + 1 < argc) {
-                opt.persona_id = utf8_to_wide(argv[++i]);
-            } else if (a == "--user-id" && i + 1 < argc) {
-                opt.user_id = utf8_to_wide(argv[++i]);
-            } else if (a == "--language" && i + 1 < argc) {
-                opt.language = utf8_to_wide(argv[++i]);
-            } else if (a == "--license-cache" && i + 1 < argc) {
-                opt.license_cache_path = utf8_to_wide(argv[++i]);
-            } else if (a == "--mods-dir" && i + 1 < argc) {
-                opt.mods_dir_override = utf8_to_wide(argv[++i]);
-            } else if (a == "--expect-exe-sha256" && i + 1 < argc) {
-                opt.expect_exe_sha256 = argv[++i];
-            } else if (a == "--expect-dbdata-sha256" && i + 1 < argc) {
-                opt.expect_dbdata_sha256 = argv[++i];
+            } else if (a == "--stage0-timeout-ms" && i + 1 < arg_count()) {
+                opt.stage0_timeout_ms = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--instance-id" && i + 1 < arg_count()) {
+                opt.instance_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                opt.pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--player-name" && i + 1 < arg_count()) {
+                opt.player_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--persona-id" && i + 1 < arg_count()) {
+                opt.persona_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--user-id" && i + 1 < arg_count()) {
+                opt.user_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--language" && i + 1 < arg_count()) {
+                opt.language = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--license-cache" && i + 1 < arg_count()) {
+                opt.license_cache_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--mods-dir" && i + 1 < arg_count()) {
+                opt.mods_dir_override = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--expect-exe-sha256" && i + 1 < arg_count()) {
+                opt.expect_exe_sha256 = args_vec[static_cast<size_t>(++i)];
+            } else if (a == "--expect-dbdata-sha256" && i + 1 < arg_count()) {
+                opt.expect_dbdata_sha256 = args_vec[static_cast<size_t>(++i)];
             } else if (a == "--force-launch") {
                 opt.force_launch = true;
+            } else if (a == "--dev-mode") {
+                opt.dev_mode = true;
             }
         }
         if (opt.exe_path.empty()) {
@@ -1222,16 +1329,16 @@ int main(int argc, char** argv) {
         std::wstring dll_name = L"fc_runtime.dll";
         std::wstring pipe_name = kDefaultPipe;
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--pid" && i + 1 < argc) {
-                pid = static_cast<DWORD>(std::stoul(argv[++i]));
-            } else if (a == "--process" && i + 1 < argc) {
-                proc_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll-name" && i + 1 < argc) {
-                dll_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--pipe" && i + 1 < argc) {
-                pipe_name = utf8_to_wide(argv[++i]);
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--pid" && i + 1 < arg_count()) {
+                pid = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--process" && i + 1 < arg_count()) {
+                proc_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll-name" && i + 1 < arg_count()) {
+                dll_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
         if (pid == 0 && !proc_name.empty()) {
@@ -1250,20 +1357,20 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "ipc") {
-        if (argc < 3) {
+        if (arg_count() < 2) {
             std::cerr << "[ERROR] Specify IPC method name (e.g. ping, status, probe_rtti, dump_typeinfo, unload)\n";
             return 1;
         }
-        const std::string method = argv[2];
+        const std::string method = args_vec[1];
         std::string params = "{}";
         std::wstring pipe_name = kDefaultPipe;
 
-        for (int i = 3; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--params" && i + 1 < argc) {
-                params = argv[++i];
-            } else if (a == "--pipe" && i + 1 < argc) {
-                pipe_name = utf8_to_wide(argv[++i]);
+        for (int i = 2; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--params" && i + 1 < arg_count()) {
+                params = args_vec[static_cast<size_t>(++i)];
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
 
@@ -1279,11 +1386,11 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "fingerprint") {
-        if (argc < 3) {
+        if (arg_count() < 2) {
             std::cerr << "[ERROR] Specify file path\n";
             return 1;
         }
-        return cmd_fingerprint(utf8_to_wide(argv[2]));
+        return cmd_fingerprint(utf8_to_wide(args_vec[1]));
     }
 
     print_usage();

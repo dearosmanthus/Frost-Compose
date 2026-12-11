@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -88,10 +89,10 @@ public sealed class TrustedDatapackRelease
     public string MaxFrameworkVersion { get; set; } = "0.2.99";
 
     [JsonPropertyName("offline_exe_sha256")]
-    public string OfflineExeSha256 { get; set; } = OfflineEnvironmentService.ExpectedOfflineExeSha256;
+    public string OfflineExeSha256 { get; set; } = "";
 
     [JsonPropertyName("offline_dbdata_sha256")]
-    public string OfflineDbdataSha256 { get; set; } = OfflineEnvironmentService.ExpectedOfflineDbdataSha256;
+    public string OfflineDbdataSha256 { get; set; } = "";
 }
 
 public sealed class InstalledDatapackRecord
@@ -107,6 +108,9 @@ public sealed class InstalledDatapackRecord
 
     [JsonPropertyName("imported_at_utc")]
     public string ImportedAtUtc { get; set; } = "";
+
+    [JsonPropertyName("dev_mode")]
+    public bool DevMode { get; set; }
 }
 
 public sealed class LauncherSettings
@@ -152,7 +156,7 @@ public sealed class Bf1EnvironmentSnapshot
     public GameEnvironmentMode Mode { get; set; } = GameEnvironmentMode.NotConfigured;
     public DbdataFileState DbdataState { get; set; } = DbdataFileState.Missing;
     public bool HasOfflineExe { get; set; }
-    public bool HasLsxDll { get; set; } // v0.2: true when white-box NativeLsxServer is available (built-in)
+    public bool HasLsxDll { get; set; } // Built-in local NativeLsxServer
     public bool HasConfigTxt { get; set; }
     public bool HasLicenseCache { get; set; }
     public bool HasConfiguredCredentials { get; set; }
@@ -161,7 +165,7 @@ public sealed class Bf1EnvironmentSnapshot
     public bool IsDatapackImported { get; set; }
     public string DatapackDisplayName { get; set; } = "未导入";
     public bool HasVanillaBackup { get; set; }
-    public string VanillaBackupSummary { get; set; } = "原版目录始终只读，无需备份或覆写";
+    public string VanillaBackupSummary { get; set; } = "只读挂载游戏目录，无需备份";
     public string CurrentOriginClientPath { get; set; } = "";
     public bool IsOriginRedirectedForOffline { get; set; }
     public List<string> ForeignFiles { get; set; } = [];
@@ -198,6 +202,7 @@ public sealed class DefaultTrustedDatapackCatalog : ITrustedDatapackCatalog
     private readonly Dictionary<string, TrustedDatapackRelease> _bySha;
 
     public string ReleasePageUrl { get; }
+    public int Count => _bySha.Count;
 
     public DefaultTrustedDatapackCatalog(
         IEnumerable<TrustedDatapackRelease>? releases = null,
@@ -209,11 +214,54 @@ public sealed class DefaultTrustedDatapackCatalog : ITrustedDatapackCatalog
         {
             foreach (var r in releases)
             {
-                if (!string.IsNullOrWhiteSpace(r.ArchiveSha256))
+                if (IsValidSha256Hex(r.ArchiveSha256) &&
+                    IsValidSha256Hex(r.OfflineExeSha256) &&
+                    IsValidSha256Hex(r.OfflineDbdataSha256))
                 {
                     _bySha[r.ArchiveSha256.Trim().ToLowerInvariant()] = r;
                 }
             }
+        }
+    }
+
+    public static bool IsValidSha256Hex(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string s = value.Trim();
+        if (s.Length != 64) return false;
+        foreach (char c in s)
+        {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    public static bool TryParseReleasesJson(string json, out List<TrustedDatapackRelease> releases)
+    {
+        releases = [];
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            var items = JsonSerializer.Deserialize<List<TrustedDatapackRelease>>(
+                json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (items is null) return false;
+            foreach (var item in items)
+            {
+                if (item is not null &&
+                    IsValidSha256Hex(item.ArchiveSha256) &&
+                    IsValidSha256Hex(item.OfflineExeSha256) &&
+                    IsValidSha256Hex(item.OfflineDbdataSha256))
+                {
+                    releases.Add(item);
+                }
+            }
+            return releases.Count > 0;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -223,10 +271,8 @@ public sealed class DefaultTrustedDatapackCatalog : ITrustedDatapackCatalog
         {
             if (File.Exists(catalogFilePath))
             {
-                var items = JsonSerializer.Deserialize<List<TrustedDatapackRelease>>(
-                    File.ReadAllText(catalogFilePath, Encoding.UTF8),
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                if (items is not null)
+                string raw = File.ReadAllText(catalogFilePath, Encoding.UTF8);
+                if (TryParseReleasesJson(raw, out var items))
                 {
                     return new DefaultTrustedDatapackCatalog(items);
                 }
@@ -267,8 +313,7 @@ public sealed class WindowsOriginRegistryAccessor : IOriginRegistryAccessor
 
     public EnvOperationResult WriteOriginClientPath(string targetPath)
     {
-        // v0.2 discipline: Frost Compose NEVER modifies system HKLM registry.
-        return new EnvOperationResult(false, "Frost Compose v0.2 禁止修改宿主机 HKLM 注册表（已由进程内虚拟化接管）");
+        return new EnvOperationResult(false, "已启用进程内虚拟化，禁止写入宿主机 HKLM 注册表");
     }
 }
 
@@ -303,15 +348,13 @@ public sealed class OfflineEnvironmentService
     public const string CurrentFrameworkVersion = "0.2.0";
     public const int RequiredDatapackSchemaVersion = 2;
     public const string RequiredDatapackFormat = "fc-bf1-offline-datapack";
-    public const string OfficialDatapackReleasePageUrl = "https://frostcompose.org/releases/datapack-v2";
+    public const string OfficialDatapackReleasePageUrl = "https://github.com/siilm/Frost-Compose";
+    public const string OfficialDatapackCatalogUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/main/official_datapack_releases.json";
+    public const string OfficialDatapackCatalogFallbackUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/feat/fc-v0.2/official_datapack_releases.json";
 
     public const string OfflineExeName = "BF1OFFLINE.exe";
     public const string DbdataName = "dbdata.dll";
     public const string ManifestName = "datapack.json";
-
-    // Verified EA/DICE signed BF1 Build 3779779 offline host + paired original dbdata.dll SHA-256
-    public const string ExpectedOfflineExeSha256 = "60d78c35b790751205597f717c1a42d6358ee564a859e28ee920f253e63b4383";
-    public const string ExpectedOfflineDbdataSha256 = "80366388cacaa3ae59bcfae36ea47bed8e74dd0c814fb016136d7ceab5bd7fac";
 
     public const string OfflineOriginClientPath = @"C:\Windows\System32\sdiagnhost.exe";
     public const string DefaultEaDesktopClientPath = @"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe";
@@ -365,10 +408,16 @@ public sealed class OfflineEnvironmentService
         WriteIndented = true
     };
 
+    private static readonly HttpClient SharedHttpClient = CreateHttpClient();
+
     private readonly IOriginRegistryAccessor _registry;
     private readonly IGameProcessChecker _processChecker;
-    private readonly ITrustedDatapackCatalog _trustedCatalog;
+    private readonly Func<string, CancellationToken, Task<string>>? _remoteCatalogFetcher;
+    private readonly bool _allowRemoteRefresh;
+    private readonly object _catalogLock = new();
+    private ITrustedDatapackCatalog _trustedCatalog;
 
+    public bool DevMode { get; }
     public string AppRoot { get; }
     public string DatapackDir { get; }
     public string StateDir { get; }
@@ -382,8 +431,11 @@ public sealed class OfflineEnvironmentService
         string appRoot,
         IOriginRegistryAccessor? registry = null,
         IGameProcessChecker? processChecker = null,
-        ITrustedDatapackCatalog? trustedCatalog = null)
+        ITrustedDatapackCatalog? trustedCatalog = null,
+        bool devMode = false,
+        Func<string, CancellationToken, Task<string>>? remoteCatalogFetcher = null)
     {
+        DevMode = devMode;
         AppRoot = appRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         DatapackDir = Path.Combine(AppRoot, "datapack");
         StateDir = Path.Combine(AppRoot, "state");
@@ -393,7 +445,78 @@ public sealed class OfflineEnvironmentService
 
         _registry = registry ?? new WindowsOriginRegistryAccessor();
         _processChecker = processChecker ?? new WindowsGameProcessChecker();
+        _remoteCatalogFetcher = remoteCatalogFetcher;
+        // Fetch remotely from GitHub by default, or whenever an explicit fetcher is injected;
+        // preserve static custom test catalogs when no remote fetcher is supplied.
+        _allowRemoteRefresh = remoteCatalogFetcher is not null || trustedCatalog is null;
         _trustedCatalog = trustedCatalog ?? DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(TrustedCatalogFilePath);
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("FrostCompose/0.2");
+        return client;
+    }
+
+    private ITrustedDatapackCatalog CurrentCatalog
+    {
+        get { lock (_catalogLock) return _trustedCatalog; }
+    }
+
+    public async Task<EnvOperationResult> RefreshTrustedCatalogAsync(CancellationToken ct = default)
+    {
+        if (!_allowRemoteRefresh)
+        {
+            return new EnvOperationResult(true, "使用本地静态发布记录");
+        }
+
+        string? envUrl = Environment.GetEnvironmentVariable("FC_DATAPACK_CATALOG_URL");
+        string[] urls = !string.IsNullOrWhiteSpace(envUrl)
+            ? [envUrl.Trim()]
+            : [OfficialDatapackCatalogUrl, OfficialDatapackCatalogFallbackUrl];
+
+        string? lastError = null;
+        foreach (string url in urls)
+        {
+            try
+            {
+                string json = _remoteCatalogFetcher is not null
+                    ? await _remoteCatalogFetcher(url, ct)
+                    : await SharedHttpClient.GetStringAsync(url, ct);
+
+                if (DefaultTrustedDatapackCatalog.TryParseReleasesJson(json, out var releases))
+                {
+                    var updated = new DefaultTrustedDatapackCatalog(releases, CurrentCatalog.ReleasePageUrl);
+                    lock (_catalogLock)
+                    {
+                        _trustedCatalog = updated;
+                    }
+                    Directory.CreateDirectory(StateDir);
+                    File.WriteAllText(TrustedCatalogFilePath, json, new UTF8Encoding(false));
+                    return new EnvOperationResult(true, $"已从仓库同步 {releases.Count} 条可信数据包记录");
+                }
+                lastError = "仓库返回的发布记录格式无效或为空";
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex.Message;
+            }
+        }
+
+        return new EnvOperationResult(false, $"无法从 GitHub 获取可信发布记录：{lastError}");
+    }
+
+    public (string ExpectedExeSha256, string ExpectedDbdataSha256) GetExpectedInstalledHashes()
+    {
+        var record = LoadInstalledDatapackRecord();
+        if (record is null || string.IsNullOrWhiteSpace(record.ArchiveSha256)) return ("", "");
+        var trusted = CurrentCatalog.FindByArchiveSha256(record.ArchiveSha256);
+        return trusted is null ? ("", "") : (trusted.OfflineExeSha256, trusted.OfflineDbdataSha256);
     }
 
     public static List<string> DetectUnmanagedForeignFiles(string gameDir)
@@ -504,14 +627,25 @@ public sealed class OfflineEnvironmentService
 
     public EnvOperationResult VerifyInstalledDatapackIntegrity()
     {
+        if (!File.Exists(OfflineHostExePath) || !File.Exists(OfflineDbdataPath))
+        {
+            return new EnvOperationResult(false, "尚未导入数据包或核心文件缺失（BF1OFFLINE.exe / dbdata.dll）");
+        }
+
         var manifest = LoadInstalledDatapackManifest();
+        if (DevMode)
+        {
+            string label = manifest is not null ? $"{manifest.Name} v{manifest.Version}" : "开发模式数据包";
+            return new EnvOperationResult(true, $"开发模式已跳过数据包可信校验（{label}）");
+        }
+
         if (manifest is null)
         {
-            return new EnvOperationResult(false, "尚未导入官方 Datapack v2");
+            return new EnvOperationResult(false, "尚未导入数据包");
         }
         if (manifest.SchemaVersion != RequiredDatapackSchemaVersion)
         {
-            return new EnvOperationResult(false, $"已安装数据包版本不受支持（schema_version={manifest.SchemaVersion}，需要 v2）");
+            return new EnvOperationResult(false, $"已安装数据包版本不受支持（schema_version={manifest.SchemaVersion}，与当前启动器不兼容）");
         }
         if (!string.Equals(manifest.Format, RequiredDatapackFormat, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(manifest.TargetGame, "bf1", StringComparison.OrdinalIgnoreCase))
@@ -522,18 +656,13 @@ public sealed class OfflineEnvironmentService
         var record = LoadInstalledDatapackRecord();
         if (record is null || string.IsNullOrWhiteSpace(record.ArchiveSha256))
         {
-            return new EnvOperationResult(false, "缺少官方发布校验记录，请重新导入官方 Datapack v2");
+            return new EnvOperationResult(false, "缺少发布校验记录，请重新导入数据包");
         }
 
-        var trusted = _trustedCatalog.FindByArchiveSha256(record.ArchiveSha256);
+        var trusted = CurrentCatalog.FindByArchiveSha256(record.ArchiveSha256);
         if (trusted is null)
         {
-            return new EnvOperationResult(false, "已安装数据包不在当前可信官方发布记录内");
-        }
-
-        if (!File.Exists(OfflineHostExePath) || !File.Exists(OfflineDbdataPath))
-        {
-            return new EnvOperationResult(false, "离线宿主 BF1OFFLINE.exe 或配对原厂 dbdata.dll 缺失");
+            return new EnvOperationResult(false, "已安装数据包不在当前可信发布记录内");
         }
 
         string actualExeSha = ComputeSha256(OfflineHostExePath);
@@ -548,7 +677,7 @@ public sealed class OfflineEnvironmentService
             return new EnvOperationResult(false, "配对原厂 dbdata.dll 完整性校验失败（哈希与官方记录不符）");
         }
 
-        return new EnvOperationResult(true, $"官方 Datapack v2 校验通过（{manifest.Name} v{manifest.Version}）");
+        return new EnvOperationResult(true, $"数据包校验通过（{manifest.Name} v{manifest.Version}）");
     }
 
     public Bf1EnvironmentSnapshot InspectEnvironment(string gameDir)
@@ -559,20 +688,22 @@ public sealed class OfflineEnvironmentService
             GameDirectory = gameDir ?? "",
             ConfiguredPlayerName = string.IsNullOrWhiteSpace(settings.PlayerName) ? "FrostPlayer" : settings.PlayerName.Trim(),
             CurrentOriginClientPath = _registry.ReadOriginClientPath(),
-            IsOriginRedirectedForOffline = true, // v0.2 in-process OriginRegistryVirtualizer
-            HasLsxDll = true,                    // v0.2 built-in white-box NativeLsxServer
-            HasVanillaBackup = true,             // v0.2 read-only gameDir never overwritten
-            VanillaBackupSummary = "原版游戏目录全程只读，无需备份或覆写",
+            IsOriginRedirectedForOffline = true,
+            HasLsxDll = true,
+            HasVanillaBackup = true,
+            VanillaBackupSummary = "只读挂载游戏目录，无需备份",
             HasLicenseCache = File.Exists(DefaultPrivateLicenseCachePath()),
             HasConfiguredCredentials = true
         };
 
         var manifest = LoadInstalledDatapackManifest();
         var dpCheck = VerifyInstalledDatapackIntegrity();
-        if (dpCheck.Ok && manifest is not null)
+        if (dpCheck.Ok)
         {
             snap.IsDatapackImported = true;
-            snap.DatapackDisplayName = $"{manifest.Name} (v{manifest.Version})";
+            snap.DatapackDisplayName = manifest is not null
+                ? $"{manifest.Name} (v{manifest.Version})"
+                : "开发模式数据包";
             snap.HasOfflineExe = File.Exists(OfflineHostExePath);
             snap.DbdataState = File.Exists(OfflineDbdataPath) ? DbdataFileState.Offline : DbdataFileState.Missing;
         }
@@ -588,7 +719,7 @@ public sealed class OfflineEnvironmentService
         {
             snap.Mode = GameEnvironmentMode.NotConfigured;
             snap.StatusSummary = "尚未配置 Battlefield 1 游戏资产目录";
-            snap.NextStepHint = "请选择已安装的 Battlefield 1 根目录（仅作只读资产源）。";
+            snap.NextStepHint = "请选择已安装的 Battlefield 1 根目录。";
             return snap;
         }
 
@@ -597,7 +728,7 @@ public sealed class OfflineEnvironmentService
         if (!snap.IsValidBf1Directory)
         {
             snap.Mode = GameEnvironmentMode.InvalidDirectory;
-            snap.StatusSummary = "目录无效：未检测到完整的 bf1.exe / Core / Data / Patch";
+            snap.StatusSummary = "目录无效：未检测到Battlefield 1 实例";
             snap.NextStepHint = "请选择完整的 Battlefield 1 安装目录。";
             return snap;
         }
@@ -609,29 +740,47 @@ public sealed class OfflineEnvironmentService
         {
             snap.Mode = GameEnvironmentMode.OfflineReady;
             snap.StatusSummary = snap.HasLicenseCache
-                ? $"离线配置已就绪（{snap.DatapackDisplayName}，原版目录只读零修改）"
+                ? $"离线配置已就绪（{snap.DatapackDisplayName}）"
                 : $"离线配置已就绪（{snap.DatapackDisplayName}，首次运行需完成一次性 EA 本机授权缓存）";
-            snap.NextStepHint = "可直接点击启动离线版；切回原版仅切换启动配置，不修改游戏文件。";
+            snap.NextStepHint = "可直接点击启动离线版。";
         }
         else
         {
             snap.Mode = GameEnvironmentMode.Vanilla;
             snap.StatusSummary = snap.IsDatapackImported
-                ? $"当前为原版启动配置（{snap.Storefront}），官方 Datapack v2 已导入随时可切"
-                : $"当前为原版启动配置（{snap.Storefront}），原版照常可用";
+                ? $"当前为原版启动配置（{snap.Storefront}），离线数据已准备好"
+                : $"当前为原版启动配置（{snap.Storefront}）";
             snap.NextStepHint = snap.IsDatapackImported
                 ? "可切换至离线配置以加载 Frost Compose 模组。"
-                : $"如需离线/模组模式，请从官方发布页（{_trustedCatalog.ReleasePageUrl}）下载 v2 .fcdatapack 并导入。";
+                : $"如需离线/模组模式，请从发布页（{CurrentCatalog.ReleasePageUrl}）下载数据包。";
         }
 
         return snap;
     }
 
-    public Task<EnvOperationResult> ImportDatapackAsync(string archivePath, CancellationToken ct = default)
-        => Task.Run(() => ImportDatapack(archivePath, ct), ct);
+    public async Task<EnvOperationResult> ImportDatapackAsync(string archivePath, CancellationToken ct = default)
+    {
+        EnvOperationResult? refreshRes = null;
+        if (!DevMode && !string.IsNullOrWhiteSpace(archivePath) && File.Exists(archivePath))
+        {
+            string archiveSha = await Task.Run(() => ComputeSha256(archivePath), ct);
+            if (CurrentCatalog.FindByArchiveSha256(archiveSha) is null)
+            {
+                refreshRes = await RefreshTrustedCatalogAsync(ct);
+            }
+        }
+
+        var imp = await Task.Run(() => ImportDatapack(archivePath, ct), ct);
+        if (!imp.Ok && refreshRes is not null && !refreshRes.Ok)
+        {
+            return new EnvOperationResult(false, $"{imp.Message}（{refreshRes.Message}）", imp.Warnings);
+        }
+        return imp;
+    }
 
     public EnvOperationResult ImportDatapack(string archivePath, CancellationToken ct = default)
     {
+        var catalog = CurrentCatalog;
         if (_processChecker.IsAnyBf1ProcessRunning(out string running))
         {
             return new EnvOperationResult(false, $"检测到游戏正在运行 ({running})，请先关闭游戏再导入数据包");
@@ -646,7 +795,7 @@ public sealed class OfflineEnvironmentService
         {
             return new EnvOperationResult(
                 false,
-                $"不支持导入散件目录或第三方补丁目录；请从官方发布页下载 v2 .fcdatapack 成品包：{_trustedCatalog.ReleasePageUrl}");
+                $"请选择压缩格式的数据包文件（.fcdatapack 或 .zip）；官方发布页：{catalog.ReleasePageUrl}");
         }
 
         if (!File.Exists(archivePath))
@@ -654,32 +803,36 @@ public sealed class OfflineEnvironmentService
             return new EnvOperationResult(false, $"找不到指定的数据包文件：{archivePath}");
         }
 
-        if (!archivePath.EndsWith(".fcdatapack", StringComparison.OrdinalIgnoreCase))
+        if (!archivePath.EndsWith(".fcdatapack", StringComparison.OrdinalIgnoreCase) &&
+            !archivePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
             return new EnvOperationResult(
                 false,
-                $"仅接收 FC 官方单独发布的 .fcdatapack 成品包，不转换其它渠道补丁；官方入口：{_trustedCatalog.ReleasePageUrl}");
+                $"不支持的数据包文件格式，请选用 .fcdatapack 或 .zip 归档；发布页：{catalog.ReleasePageUrl}");
         }
 
         ct.ThrowIfCancellationRequested();
 
-        // 1. Verify whole-package SHA-256 against FC trusted official release catalog FIRST
-        //    (never trust self-reported hashes inside the archive alone).
         string archiveSha = ComputeSha256(archivePath);
-        var trusted = _trustedCatalog.FindByArchiveSha256(archiveSha);
-        if (trusted is null)
+        TrustedDatapackRelease? trusted = null;
+        if (!DevMode)
         {
-            return new EnvOperationResult(
-                false,
-                $"整包 SHA-256（{archiveSha[..16]}...）未在 FC 官方可信发布记录中，拒绝导入非官方或损坏包。请从官方发布页下载：{_trustedCatalog.ReleasePageUrl}");
-        }
+            // 1. Verify whole-package SHA-256 against GitHub/cached trusted release catalog FIRST.
+            trusted = catalog.FindByArchiveSha256(archiveSha);
+            if (trusted is null)
+            {
+                return new EnvOperationResult(
+                    false,
+                    $"整包 SHA-256（{archiveSha[..16]}...）未在可信发布记录中，请确保数据包来源可靠（或使用 --dev-mode）：{catalog.ReleasePageUrl}");
+            }
 
-        // 2. Verify framework version compatibility
-        if (!IsVersionInRange(CurrentFrameworkVersion, trusted.MinFrameworkVersion, trusted.MaxFrameworkVersion))
-        {
-            return new EnvOperationResult(
-                false,
-                $"该 Datapack 要求框架版本 {trusted.MinFrameworkVersion}..{trusted.MaxFrameworkVersion}，当前框架为 {CurrentFrameworkVersion}。");
+            // 2. Verify framework version compatibility
+            if (!IsVersionInRange(CurrentFrameworkVersion, trusted.MinFrameworkVersion, trusted.MaxFrameworkVersion))
+            {
+                return new EnvOperationResult(
+                    false,
+                    $"该 Datapack 要求框架版本 {trusted.MinFrameworkVersion}..{trusted.MaxFrameworkVersion}，当前框架为 {CurrentFrameworkVersion}。");
+            }
         }
 
         string stagingDir = Path.Combine(AppRoot, $"datapack.staging_{Guid.NewGuid():N}");
@@ -687,7 +840,7 @@ public sealed class OfflineEnvironmentService
         {
             using var zip = ZipFile.OpenRead(archivePath);
 
-            // 3. Strictly reject unexpected/legacy/traversal entries (no 2042LSX.dll, dinput8.dll, .reg, etc.)
+            // 3. Reject unexpected/traversal entries in normal mode; in DevMode require core binaries and allow flat datapack entries.
             var entryMap = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in zip.Entries)
             {
@@ -696,88 +849,129 @@ public sealed class OfflineEnvironmentService
                 if (norm.EndsWith('/')) continue;
                 if (norm.Contains("..", StringComparison.Ordinal) || norm.Contains('/', StringComparison.Ordinal))
                 {
-                    return new EnvOperationResult(false, $"拒绝导入：数据包包含非法子路径条目 {entry.FullName}");
+                    return new EnvOperationResult(false, $"拒绝导入：数据包内含非法子路径条目 {entry.FullName}");
                 }
-                if (!AllowedDatapackEntries.Contains(norm))
+                if (!DevMode && !AllowedDatapackEntries.Contains(norm))
                 {
-                    return new EnvOperationResult(false, $"拒绝导入：数据包包含不允许的条目 {norm}（v2 包仅允许 datapack.json、BF1OFFLINE.exe 与配对原厂 dbdata.dll）");
+                    return new EnvOperationResult(false, $"拒绝导入：数据包内含意料之外的条目 {norm}");
                 }
-                entryMap[norm] = entry;
-            }
-
-            foreach (string req in AllowedDatapackEntries)
-            {
-                if (!entryMap.ContainsKey(req))
+                if (AllowedDatapackEntries.Contains(norm))
                 {
-                    return new EnvOperationResult(false, $"拒绝导入：数据包缺少必需文件 {req}");
+                    entryMap[norm] = entry;
                 }
             }
 
-            // 4. Parse & validate datapack.json (schema_version == 2)
-            DatapackManifest? manifest;
-            using (var reader = new StreamReader(entryMap[ManifestName].Open(), Encoding.UTF8))
+            if (DevMode)
             {
-                manifest = JsonSerializer.Deserialize<DatapackManifest>(reader.ReadToEnd(), JsonOpts);
+                foreach (string req in new[] { OfflineExeName, DbdataName })
+                {
+                    if (!entryMap.ContainsKey(req))
+                    {
+                        return new EnvOperationResult(false, $"拒绝导入：数据包缺少必需文件 {req}");
+                    }
+                }
             }
-            if (manifest is null ||
-                manifest.SchemaVersion != RequiredDatapackSchemaVersion ||
-                !string.Equals(manifest.Format, RequiredDatapackFormat, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(manifest.TargetGame, "bf1", StringComparison.OrdinalIgnoreCase))
+            else
             {
-                return new EnvOperationResult(
-                    false,
-                    $"拒绝导入：仅支持官方 Datapack v2（schema_version=2），旧版或非标准包不可启用。官方入口：{_trustedCatalog.ReleasePageUrl}");
-            }
-
-            if (!string.Equals(manifest.Id, trusted.Id, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(manifest.Version, trusted.Version, StringComparison.OrdinalIgnoreCase))
-            {
-                return new EnvOperationResult(false, "拒绝导入：包内清单 ID/版本与官方发布记录不一致");
-            }
-
-            var exeEntry = manifest.Files.FirstOrDefault(f => string.Equals(f.Path, OfflineExeName, StringComparison.OrdinalIgnoreCase));
-            var dbEntry = manifest.Files.FirstOrDefault(f => string.Equals(f.Path, DbdataName, StringComparison.OrdinalIgnoreCase));
-            if (manifest.Files.Count != 2 || exeEntry is null || dbEntry is null)
-            {
-                return new EnvOperationResult(false, "拒绝导入：Datapack v2 清单文件列表必须严格仅包含 BF1OFFLINE.exe 与 dbdata.dll");
+                foreach (string req in AllowedDatapackEntries)
+                {
+                    if (!entryMap.ContainsKey(req))
+                    {
+                        return new EnvOperationResult(false, $"拒绝导入：数据包缺少必需文件 {req}");
+                    }
+                }
             }
 
-            if (!string.Equals(exeEntry.Sha256, trusted.OfflineExeSha256, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(dbEntry.Sha256, trusted.OfflineDbdataSha256, StringComparison.OrdinalIgnoreCase))
+            DatapackManifest? manifest = null;
+            if (entryMap.TryGetValue(ManifestName, out var manifestZipEntry))
             {
-                return new EnvOperationResult(false, "拒绝导入：清单文件摘要与官方可信发布记录不一致");
+                try
+                {
+                    using var reader = new StreamReader(manifestZipEntry.Open(), Encoding.UTF8);
+                    manifest = JsonSerializer.Deserialize<DatapackManifest>(reader.ReadToEnd(), JsonOpts);
+                }
+                catch when (DevMode)
+                {
+                    manifest = null;
+                }
             }
 
-            // 5. Extract into isolated staging directory and verify extracted files byte-for-byte
-            Directory.CreateDirectory(stagingDir);
-            foreach (string name in AllowedDatapackEntries)
+            if (!DevMode)
             {
-                ct.ThrowIfCancellationRequested();
-                string dst = Path.Combine(stagingDir, name);
-                entryMap[name].ExtractToFile(dst, overwrite: true);
+                if (manifest is null ||
+                    manifest.SchemaVersion != RequiredDatapackSchemaVersion ||
+                    !string.Equals(manifest.Format, RequiredDatapackFormat, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(manifest.TargetGame, "bf1", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new EnvOperationResult(
+                        false,
+                        $"拒绝导入：此数据包不受信任或版本不兼容。官方入口：{catalog.ReleasePageUrl}");
+                }
+
+                if (!string.Equals(manifest.Id, trusted!.Id, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(manifest.Version, trusted.Version, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new EnvOperationResult(false, "拒绝导入：包内清单 ID/版本与可信发布记录不一致");
+                }
+
+                var exeEntry = manifest.Files.FirstOrDefault(f => string.Equals(f.Path, OfflineExeName, StringComparison.OrdinalIgnoreCase));
+                var dbEntry = manifest.Files.FirstOrDefault(f => string.Equals(f.Path, DbdataName, StringComparison.OrdinalIgnoreCase));
+                if (manifest.Files.Count != 2 || exeEntry is null || dbEntry is null)
+                {
+                    return new EnvOperationResult(false, "拒绝导入：Datapack 清单文件损坏。");
+                }
+
+                if (!string.Equals(exeEntry.Sha256, trusted.OfflineExeSha256, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(dbEntry.Sha256, trusted.OfflineDbdataSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new EnvOperationResult(false, "拒绝导入：清单文件摘要与可信发布记录不一致");
+                }
+
+                // 5. Extract into isolated staging directory and verify extracted files byte-for-byte
+                Directory.CreateDirectory(stagingDir);
+                foreach (string name in AllowedDatapackEntries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string dst = Path.Combine(stagingDir, name);
+                    entryMap[name].ExtractToFile(dst, overwrite: true);
+                }
+
+                string stagedExe = Path.Combine(stagingDir, OfflineExeName);
+                string stagedDb = Path.Combine(stagingDir, DbdataName);
+                if (new FileInfo(stagedExe).Length != exeEntry.Size ||
+                    !string.Equals(ComputeSha256(stagedExe), trusted.OfflineExeSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new EnvOperationResult(false, "拒绝导入：解压后的文件 SHA-256 校验失败");
+                }
+                if (new FileInfo(stagedDb).Length != dbEntry.Size ||
+                    !string.Equals(ComputeSha256(stagedDb), trusted.OfflineDbdataSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new EnvOperationResult(false, "拒绝导入：解压后的配对原厂 dbdata.dll 大小或 SHA-256 校验失败");
+                }
+            }
+            else
+            {
+                Directory.CreateDirectory(stagingDir);
+                foreach (var kv in entryMap)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    kv.Value.ExtractToFile(Path.Combine(stagingDir, kv.Key), overwrite: true);
+                }
             }
 
-            string stagedExe = Path.Combine(stagingDir, OfflineExeName);
-            string stagedDb = Path.Combine(stagingDir, DbdataName);
-            if (new FileInfo(stagedExe).Length != exeEntry.Size ||
-                !string.Equals(ComputeSha256(stagedExe), trusted.OfflineExeSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                return new EnvOperationResult(false, "拒绝导入：解压后的 BF1OFFLINE.exe 大小或 SHA-256 校验失败");
-            }
-            if (new FileInfo(stagedDb).Length != dbEntry.Size ||
-                !string.Equals(ComputeSha256(stagedDb), trusted.OfflineDbdataSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                return new EnvOperationResult(false, "拒绝导入：解压后的配对原厂 dbdata.dll 大小或 SHA-256 校验失败");
-            }
-
-            // 6. Atomically promote staged files into DatapackDir without disturbing existing valid pack until verified
+            // 6. Atomically promote staged files into DatapackDir once ready
             Directory.CreateDirectory(DatapackDir);
-            foreach (string name in AllowedDatapackEntries)
+            foreach (var kv in entryMap)
             {
-                File.Copy(Path.Combine(stagingDir, name), Path.Combine(DatapackDir, name), overwrite: true);
+                File.Copy(Path.Combine(stagingDir, kv.Key), Path.Combine(DatapackDir, kv.Key), overwrite: true);
+            }
+            if (DevMode && !entryMap.ContainsKey(ManifestName))
+            {
+                string installedManifest = Path.Combine(DatapackDir, ManifestName);
+                if (File.Exists(installedManifest)) File.Delete(installedManifest);
             }
 
-            // Clean any legacy v1 files inside DatapackDir only (never touch gameDir!)
+            // Clean any obsolete files inside DatapackDir
             string legacyLsx = Path.Combine(DatapackDir, "2042LSX.dll");
             if (File.Exists(legacyLsx)) File.Delete(legacyLsx);
 
@@ -785,25 +979,33 @@ public sealed class OfflineEnvironmentService
             var rec = new InstalledDatapackRecord
             {
                 ArchiveSha256 = archiveSha,
-                Id = trusted.Id,
-                Version = trusted.Version,
-                ImportedAtUtc = DateTime.UtcNow.ToString("O")
+                Id = trusted?.Id ?? manifest?.Id ?? "dev-datapack",
+                Version = trusted?.Version ?? manifest?.Version ?? "dev",
+                ImportedAtUtc = DateTime.UtcNow.ToString("O"),
+                DevMode = DevMode
             };
             File.WriteAllText(InstalledDatapackRecordPath, JsonSerializer.Serialize(rec, JsonOpts), new UTF8Encoding(false));
 
-            return new EnvOperationResult(true, $"已校验并导入官方 Datapack v2：{manifest.Name} (v{manifest.Version})");
+            string displayLabel = manifest is not null
+                ? $"{manifest.Name} (v{manifest.Version})"
+                : Path.GetFileName(archivePath);
+            return new EnvOperationResult(
+                true,
+                DevMode
+                    ? $"已通过开发模式免校验导入：{displayLabel}"
+                    : $"已校验并导入 Datapack：{displayLabel}");
         }
         catch (OperationCanceledException)
         {
-            return new EnvOperationResult(false, "已取消导入官方 Datapack v2");
+            return new EnvOperationResult(false, "已取消导入 Datapack");
         }
         catch (InvalidDataException)
         {
-            return new EnvOperationResult(false, $"拒绝导入：数据包文件已损坏或非有效压缩归档。官方入口：{_trustedCatalog.ReleasePageUrl}");
+            return new EnvOperationResult(false, $"拒绝导入：数据包文件已损坏或非有效压缩归档。官方入口：{catalog.ReleasePageUrl}");
         }
         catch (Exception ex)
         {
-            return new EnvOperationResult(false, $"导入官方 Datapack v2 失败：{ex.Message}");
+            return new EnvOperationResult(false, $"导入 Datapack 失败：{ex.Message}");
         }
         finally
         {
@@ -833,7 +1035,7 @@ public sealed class OfflineEnvironmentService
 
         if (!IsValidBf1GameDirectory(gameDir))
         {
-            return new EnvOperationResult(false, "请选择有效的 Battlefield 1 游戏资产目录（需包含 bf1.exe / Core / Data / Patch）");
+            return new EnvOperationResult(false, "请选择有效的 Battlefield 1 游戏资产目录");
         }
 
         ct.ThrowIfCancellationRequested();
@@ -851,7 +1053,7 @@ public sealed class OfflineEnvironmentService
 
         return new EnvOperationResult(
             true,
-            $"已切换至离线启动配置（原版目录保持只读零修改，系统 HKLM 注册表零写入）");
+            $"已切换至离线启动配置");
     }
 
     public Task<EnvOperationResult> SwitchToVanillaAsync(string gameDir, CancellationToken ct = default)
@@ -880,25 +1082,23 @@ public sealed class OfflineEnvironmentService
             var leftovers = DetectUnmanagedForeignFiles(gameDir);
             if (leftovers.Count > 0)
             {
-                warnings.Add($"提示：游戏目录中检测到非官方第三方文件（{string.Join(", ", leftovers)}），建议清理后再运行原版联机以避开 EA AntiCheat 拦截。");
+                warnings.Add($"提示：游戏目录中包含非官方第三方文件（{string.Join(", ", leftovers)}），建议清理后再运行原版以避开 EA AntiCheat 拦截。");
             }
         }
 
         return new EnvOperationResult(
             true,
-            $"已切换至原版启动配置（走原版启动路径，不加载 FC 离线组件，游戏目录只读零修改）",
+            $"已切换至原版启动配置",
             warnings);
     }
 
     public EnvOperationResult EnsureOriginRegistryForOffline()
     {
-        // v0.2: Handled entirely in-process by OriginRegistryVirtualizer (zero HKLM writes).
-        return new EnvOperationResult(true, "v0.2 已启用进程内 Origin 注册表虚拟化，无需修改系统 HKLM 注册表");
+        return new EnvOperationResult(true, "已启用进程内 Origin 注册表虚拟化");
     }
 
     public EnvOperationResult SaveOfflineCredentials(string gameDir, string email, string password, string playerName)
     {
-        // v0.2 security discipline: NEVER store plaintext EA email/password or write config.txt into gameDir.
         playerName = string.IsNullOrWhiteSpace(playerName) ? "FrostPlayer" : playerName.Trim();
         var settings = LoadSettings();
         if (!string.IsNullOrWhiteSpace(gameDir))
@@ -907,7 +1107,7 @@ public sealed class OfflineEnvironmentService
         }
         settings.PlayerName = playerName;
         SaveSettings(settings);
-        return new EnvOperationResult(true, $"已保存离线玩家名称（{playerName}）至 Frost Compose 配置（不向游戏目录写入明文凭据）");
+        return new EnvOperationResult(true, $"已保存离线玩家名称（{playerName}）至 Frost Compose 配置");
     }
 
     public EnvOperationResult QuarantineForeignFiles(string gameDir)
@@ -925,7 +1125,7 @@ public sealed class OfflineEnvironmentService
         var foreign = DetectUnmanagedForeignFiles(gameDir);
         if (foreign.Count == 0)
         {
-            return new EnvOperationResult(true, "未检测到非官方第三方残留文件");
+            return new EnvOperationResult(true, "未检测到第三方残留文件");
         }
 
         string quarantineDir = Path.Combine(AppRoot, "backups", "quarantine", DateTime.Now.ToString("yyyyMMdd_HHmmss"));
@@ -941,7 +1141,7 @@ public sealed class OfflineEnvironmentService
                 moved++;
             }
         }
-        return new EnvOperationResult(true, $"已将 {moved} 个非官方残留文件安全隔离至 {quarantineDir}");
+        return new EnvOperationResult(true, $"已将 {moved} 个残留文件安全隔离至 {quarantineDir}");
     }
 
     public static string ComputeSha256(string filePath)

@@ -1,10 +1,10 @@
 # 01. 离线宿主布局、三段确定性启动与 Origin LSX v3 协议分析
 
-> 本篇总结 Frost Compose `v0.2` 离线运行平台（`launcher/` + `runtime/bf1/lsx/`）的实证逆向成果，说明如何在 **0 修改原版游戏目录、0 修改 `HKLM` 注册表、0 依赖外部黑盒 DLL** 的前提下实现稳定离线启动与同机多开。
+> 本篇总结 Frost Compose 离线运行平台（`launcher/` + `runtime/bf1/lsx/`）的实证逆向成果，说明如何在不修改原版游戏目录、`HKLM` 注册表或依赖外部黑盒 DLL 的前提下实现稳定离线启动与同机多开。
 
 ---
 
-## 1. Datapack v2 只读零拷贝目录布局
+## 1. 离线数据包（Datapack）零拷贝目录布局
 
 通过对独立宿主目录与只读原版 BF1 目录跨盘符对照实测，确认 Windows 加载器与 Frostbite 3 的精确查找顺序：
 
@@ -17,13 +17,13 @@
 <datapack_dir>/
 ├── BF1OFFLINE.exe        # SHA-256 校验通过的离线宿主（EA/DICE 原厂签名）
 ├── dbdata.dll            # SHA-256 校验通过的配对原件（EA/DICE 原厂签名）
-├── datapack.json         # schema_version = 2 完整性清单
-├── Core  ──[NTFS Junction]──▶ <GameAssetsDir>\Core   (免管理员目录联接，FC 承诺只读访问、零写入)
+├── datapack.json         # 数据包完整性清单
+├── Core  ──[NTFS Junction]──▶ <GameAssetsDir>\Core   (免管理员目录联接，只读访问)
 ├── Data  ──[NTFS Junction]──▶ <GameAssetsDir>\Data
 └── Patch ──[NTFS Junction]──▶ <GameAssetsDir>\Patch
 ```
 
-- 启动进程时将 `CWD` 设为 `<GameAssetsDir>`，其余运行时辅助 DLL（如 `Extension.Twinkle.Codec_Win64_retail.dll`、`amd_ags_x64.dll`）自动从 `<GameAssetsDir>` 加载；普通 NTFS junction 本身不限制系统级写权限，零修改由 Frost Compose 启动器与运行时行为契约保证（全程 0 写入、0 覆写）。
+- 启动进程时将 `CWD` 设为 `<GameAssetsDir>`，其余运行时辅助 DLL（如 `Extension.Twinkle.Codec_Win64_retail.dll`、`amd_ags_x64.dll`）自动从 `<GameAssetsDir>` 加载。
 - 删除联接点务必使用 `cmd /c rmdir <junction>` 或 `RemoveDirectoryW`，**严禁**对联接点执行递归删除。
 
 ---
@@ -37,7 +37,7 @@
 | 引擎耦合度 | **零** Frostbite 引擎、渲染、UDP 或第三方模块依赖 |
 | 注册表访问 | 与 `BF1OFFLINE.exe` 均仅只读查询 `SOFTWARE\Wow6432Node\Origin` 下的 `ClientPath` |
 
-**进程内注册表虚拟化**：挂接 `RegOpenKeyExW` / `RegQueryValueExW` 等读取入口，对 `Origin\ClientPath` 进程内返回 `C:\Windows\System32\sdiagnhost.exe`（系统存在文件占位即可），全程不触碰真实 `HKLM`，也不会拉起 Origin/EA App 客户端。
+**进程内注册表虚拟化**：挂接 `RegOpenKeyExW` / `RegQueryValueExW` 等读取入口，对 `Origin\ClientPath` 返回 `C:\Windows\System32\sdiagnhost.exe`，透传其他真实注册表读取，也不会拉起 Origin/EA App 客户端。
 
 ---
 

@@ -21,7 +21,7 @@
 
 | 文档 | 核心内容 | 适用场景 |
 |---|---|---|
-| [01-offline-bootstrap-and-lsx.md](./01-offline-bootstrap-and-lsx.md) | Datapack v2 只读 NTFS 联接布局、`dbdata.dll` 边界、`CREATE_SUSPENDED` 三段启动时序、Origin LSX v3 完整线协议与会话密钥推导 | 排查启动竞态、同机双开隔离、离线身份（`PersonaId`/`PlayerName`）与 LSX 通信问题 |
+| [01-offline-bootstrap-and-lsx.md](./01-offline-bootstrap-and-lsx.md) | 离线数据包 (Datapack) 只读 NTFS 联接布局、`dbdata.dll` 边界、`CREATE_SUSPENDED` 三段启动时序、Origin LSX v3 完整线协议与会话密钥推导 | 排查启动竞态、同机双开隔离、离线身份（`PersonaId`/`PlayerName`）与 LSX 通信问题 |
 | [02-engine-reflection-and-settings.md](./02-engine-reflection-and-settings.md) | `TypeInfo` 运行期目录（14,473 类型）、`SettingsManager`（96 实例）内存布局、核心 `SystemSettings` 字段、零售 `ConsoleRegistry` 裁剪边界与 `CString` 堆释放陷阱 | 通过 `FcHostApi` 安全读写引擎设置、避免 `MemoryArena::free` 崩溃、排查反射与控制台命令问题 |
 | [03-client-state-machine-and-server-lifecycle.md](./03-client-state-machine-and-server-lifecycle.md) | `ClientState` 枚举、`Client::updateState` 与 `Client::onMessage` 建房/直连序列、`fb::Main::requestStopServer()`、`Server::start` 与 `createServerBackend` 零售后端表 | 实现建房/进图/切图/直连状态切换、控制 `ServerSpawnInfo` 与无 Blaze 本地服务端启动 |
 | [04-udp-socket-abi-and-ghost-bitstream.md](./04-udp-socket-abi-and-ghost-bitstream.md) | `ISocketManagerFactory` / `ISocketManager` / `ISocket` 完整 MSVC x64 虚表 ABI、MinGW vs MSVC ABI 避坑、Winsock2 UDP 实务、`SecureReason` 枚举与 Ghost 比特流容量对齐规则 | 实现自定义传输层/局域网联机、排查 `Receive Stream Mismatch` 与断线原因码 |

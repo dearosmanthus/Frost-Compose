@@ -424,7 +424,7 @@ void RuntimeHost::initialize_worker() {
     });
 
     // Stage 0 fast PE inspection (skip 208MB disk SHA-256 while host main thread is suspended;
-    // fc_launcher verifies Datapack v2 SHA-256 pre-launch, and Stage 1 backfills full hash).
+    // fc_launcher verifies datapack SHA-256 pre-launch, and Stage 1 backfills full hash).
     fc::pe::ModuleFingerprint fp{};
     if (fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, false)) {
         char stamp_hex[16]{};

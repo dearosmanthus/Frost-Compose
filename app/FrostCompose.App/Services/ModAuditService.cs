@@ -113,7 +113,7 @@ public static class ModAuditService
             result.Outdated = true;
             result.NetworkTier = ModNetworkTier.GameplayShared;
             result.DiagnosticKind = "outdated_mod";
-            result.Reason = $"mod.json schema_version={mod.SchemaVersion} is outdated; Frost Compose v0.2 requires schema_version={RequiredSchemaVersion}";
+            result.Reason = $"mod.json schema_version={mod.SchemaVersion} is unsupported; Frost Compose requires schema_version={RequiredSchemaVersion}";
             return result;
         }
 

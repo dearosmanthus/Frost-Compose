@@ -51,11 +51,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public event Action? RequestImportDatapack;
     public event Action? LogsUpdated;
 
-    public MainViewModel()
+    public bool IsDevMode { get; }
+
+    public MainViewModel() : this(App.IsDevMode)
     {
+    }
+
+    public MainViewModel(bool devMode)
+    {
+        IsDevMode = devMode;
         _launcher = new LauncherService();
         _modRegistry = new ModRegistryService(_launcher.RepoRoot);
-        _envService = new OfflineEnvironmentService(_launcher.RepoRoot);
+        _envService = new OfflineEnvironmentService(_launcher.RepoRoot, devMode: devMode);
 
         LoadPersistedSettings();
         ThemeService.ApplyThemeAndAccent(_themePreference, _accentColorHex);
@@ -116,13 +123,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         RefreshEnvironmentSnapshot(logErrors: false);
         RefreshModCatalogLocal();
-        AddLog("INFO", "启动器已就绪");
+        AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：已跳过数据包可信校验）" : "启动器已就绪");
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         _pollTimer.Tick += async (_, _) => await PollRuntimeStatusAsync();
         _pollTimer.Start();
 
         _ = PollRuntimeStatusAsync();
+        if (!IsDevMode)
+        {
+            _ = SyncTrustedCatalogOnStartupAsync();
+        }
+    }
+
+    private async Task SyncTrustedCatalogOnStartupAsync()
+    {
+        try
+        {
+            var res = await _envService.RefreshTrustedCatalogAsync();
+            if (_disposed) return;
+            if (res.Ok)
+            {
+                AddLog("INFO", res.Message);
+                RefreshEnvironmentSnapshot(logErrors: false);
+            }
+            else
+            {
+                AddLog("WARN", res.Message);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) AddLog("WARN", $"同步可信数据包记录失败：{ex.Message}");
+        }
     }
 
     // ==================== Theme, Personalization & OOBE ====================
@@ -576,7 +609,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool ShowBackupRow => EnvironmentSnapshot.IsValidBf1Directory && (EnvironmentSnapshot.HasVanillaBackup || EnvironmentSnapshot.IsDatapackImported);
 
-    public string VanillaBackupStatusText => EnvironmentSnapshot.HasVanillaBackup ? "已备份" : "切换离线时自动备份";
+    public string VanillaBackupStatusText => string.IsNullOrWhiteSpace(EnvironmentSnapshot.VanillaBackupSummary)
+        ? "只读挂载（无需备份）"
+        : EnvironmentSnapshot.VanillaBackupSummary;
 
     public bool HasForeignFiles => EnvironmentSnapshot.ForeignFiles.Count > 0;
 
@@ -1223,12 +1258,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (!dpCheck.Ok)
             {
                 AddLog("ERR", dpCheck.Message);
-                SetFeedback("官方 Datapack v2 完整性校验失败，无法进入离线启动", "error");
+                SetFeedback("数据包完整性校验失败，无法进入离线启动", "error");
                 return;
             }
 
             string exePath = _envService.OfflineHostExePath;
-            AddLog("INFO", forceLaunch ? "正在强制启动离线版（Datapack v2 隔离模式）..." : "正在启动离线版（Datapack v2 隔离模式）...");
+            var (expectExeSha, expectDbSha) = IsDevMode ? ("", "") : _envService.GetExpectedInstalledHashes();
+            AddLog("INFO", forceLaunch ? "正在强制启动离线版（数据包隔离模式）..." : "正在启动离线版（数据包隔离模式）...");
             var res = await _launcher.LaunchAndInjectAsync(
                 exePath,
                 LaunchArgs,
@@ -1236,7 +1272,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 LaunchEarlyInject,
                 forceLaunch,
                 gameAssetsDir: GameDirectory,
-                playerName: EnvironmentSnapshot.ConfiguredPlayerName);
+                playerName: EnvironmentSnapshot.ConfiguredPlayerName,
+                devMode: IsDevMode,
+                expectExeSha256: expectExeSha,
+                expectDbdataSha256: expectDbSha);
 
             if (res.Ok)
             {
