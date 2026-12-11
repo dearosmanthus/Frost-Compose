@@ -186,16 +186,18 @@ public sealed class LauncherService
         string playerName = "",
         bool devMode = false,
         string expectExeSha256 = "",
-        string expectDbdataSha256 = "")
+        string expectDbdataSha256 = "",
+        string eaAuthFile = "")
     {
         string assetsArg = string.IsNullOrWhiteSpace(gameAssetsDir) ? "" : $" --game-assets-dir \"{gameAssetsDir}\"";
         string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
         string playerArg = string.IsNullOrWhiteSpace(playerName) ? "" : $" --player-name \"{playerName}\"";
         string expectExeArg = string.IsNullOrWhiteSpace(expectExeSha256) ? "" : $" --expect-exe-sha256 {expectExeSha256.Trim()}";
         string expectDbArg = string.IsNullOrWhiteSpace(expectDbdataSha256) ? "" : $" --expect-dbdata-sha256 {expectDbdataSha256.Trim()}";
+        string eaAuthArg = string.IsNullOrWhiteSpace(eaAuthFile) ? "" : $" --ea-auth-file \"{eaAuthFile}\"";
         string forceFlag = forceLaunch ? " --force-launch" : "";
         string devFlag = devMode ? " --dev-mode" : "";
-        return $"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg} --dll \"{runtimeDllPath}\"{expectExeArg}{expectDbArg}{forceFlag}{devFlag}";
+        return $"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg}{eaAuthArg} --dll \"{runtimeDllPath}\"{expectExeArg}{expectDbArg}{forceFlag}{devFlag}";
     }
 
     public Task<LauncherExecResult> LaunchAndInjectAsync(
@@ -209,20 +211,45 @@ public sealed class LauncherService
         bool devMode = false,
         string expectExeSha256 = "",
         string expectDbdataSha256 = "",
+        string eaAuthFile = "",
         CancellationToken ct = default)
     {
         _ = delayMs;
         _ = earlyInject;
         return RunLauncherAsync(
-            BuildLaunchArguments(exePath, RuntimeDllPath, args, forceLaunch, gameAssetsDir, playerName, devMode, expectExeSha256, expectDbdataSha256),
+            BuildLaunchArguments(exePath, RuntimeDllPath, args, forceLaunch, gameAssetsDir, playerName, devMode, expectExeSha256, expectDbdataSha256, eaAuthFile),
             ct);
+    }
+
+    public string ResolveLatestRuntimeLogPath()
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(RuntimeLogPath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                string? newest = Directory.EnumerateFiles(dir, "fc_runtime*.log", SearchOption.TopDirectoryOnly)
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(newest))
+                {
+                    return newest;
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to default RuntimeLogPath
+        }
+        return RuntimeLogPath;
     }
 
     public long GetRuntimeLogFileSize()
     {
         try
         {
-            return File.Exists(RuntimeLogPath) ? new FileInfo(RuntimeLogPath).Length : 0;
+            string path = ResolveLatestRuntimeLogPath();
+            return File.Exists(path) ? new FileInfo(path).Length : 0;
         }
         catch
         {
@@ -231,19 +258,20 @@ public sealed class LauncherService
     }
 
     /// <summary>
-    /// Fast O(1) tail reader: seeks from the end of fc_runtime.log (at most maxTailBytes)
+    /// Fast O(1) tail reader: seeks from the end of the latest fc_runtime*.log (at most maxTailBytes)
     /// so multi-hundred-MB logs never block or stutter the UI.
     /// </summary>
     public RuntimeLogTailSnapshot ReadRuntimeLogTailFast(int maxLines = 500, int maxTailBytes = 256 * 1024)
     {
-        if (!File.Exists(RuntimeLogPath))
+        string logPath = ResolveLatestRuntimeLogPath();
+        if (!File.Exists(logPath))
         {
             return new RuntimeLogTailSnapshot([], 0, false, false, "");
         }
 
         try
         {
-            using var fs = new FileStream(RuntimeLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long totalLen = fs.Length;
             if (totalLen == 0)
             {

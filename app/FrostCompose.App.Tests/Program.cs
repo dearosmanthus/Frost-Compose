@@ -714,19 +714,20 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         Assert(afterFailedImport.IsDatapackImported && afterFailedImport.Mode == GameEnvironmentMode.OfflineReady && afterFailedImport.CanLaunchOffline,
             "Failed import must preserve existing valid datapack and active Offline profile");
 
-        // Save player name (must NOT create plaintext config.txt in gameDir!)
+        // Save player name + DPAPI-encrypted EA credentials (must NOT create plaintext config.txt in gameDir!)
+        env.LicenseCachePath = Path.Combine(tmpRoot, "state", "test_1026023.lic");
         var credRes = env.SaveOfflineCredentials(steamBf1, "pilot@example.com", "secret123", "AcePilot");
         Assert(credRes.Ok, $"SaveOfflineCredentials failed: {credRes.Message}");
         Assert(!File.Exists(Path.Combine(steamBf1, "config.txt")), "Must NEVER write plaintext config.txt into gameDir");
+        Assert(File.Exists(env.EncryptedAuthPath), "DPAPI encrypted EA auth blob must be created under app state dir");
+        Assert(!File.ReadAllText(env.EncryptedAuthPath).Contains("secret123", StringComparison.Ordinal),
+            "Encrypted EA auth blob must NEVER contain plaintext password");
         Assert(env.InspectEnvironment(steamBf1).ConfiguredPlayerName == "AcePilot", "ConfiguredPlayerName must persist");
 
-        // Switch Offline -> Vanilla -> Offline (pure profile switch, zero disk/registry mutation)
-        var toVan = env.SwitchToVanilla(steamBf1);
-        Assert(toVan.Ok && env.InspectEnvironment(steamBf1).Mode == GameEnvironmentMode.Vanilla,
-            "SwitchToVanilla must switch profile cleanly");
-        var toOff2 = env.SwitchToOffline(steamBf1);
-        Assert(toOff2.Ok && env.InspectEnvironment(steamBf1).Mode == GameEnvironmentMode.OfflineReady,
-            "Second SwitchToOffline must succeed cleanly");
+        // Direct read-only offline launch: importing datapack keeps Mode == OfflineReady without redundant profile toggle
+        Assert(env.InspectEnvironment(steamBf1).Mode == GameEnvironmentMode.OfflineReady &&
+               env.InspectEnvironment(steamBf1).CanLaunchOffline,
+            "Imported datapack must remain directly launchable as OfflineReady");
 
         // Tampering with installed BF1OFFLINE.exe fails integrity check BEFORE launch
         File.WriteAllBytes(env.OfflineHostExePath, "TAMPERED_HOST"u8.ToArray());

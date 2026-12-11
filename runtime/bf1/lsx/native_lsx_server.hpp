@@ -16,6 +16,7 @@ struct NativeLsxConfig {
     std::string  language           = "zh_CN";
     std::string  content_id         = "1026023";
     std::wstring license_cache_path;                 // default: %LOCALAPPDATA%\FrostCompose\licenses\1026023.lic
+    std::wstring ea_auth_path;                       // optional DPAPI-encrypted EA auth blob (%LOCALAPPDATA%\FrostCompose\state\ea_auth.dpapi)
 };
 
 struct NativeLsxStats {
@@ -58,6 +59,9 @@ public:
     // Resolve default FC private license cache path (%LOCALAPPDATA%\FrostCompose\licenses\<content_id>.lic).
     static std::wstring default_license_cache_path(const std::string& content_id = "1026023");
 
+    // Resolve default DPAPI-encrypted EA auth blob path (%LOCALAPPDATA%\FrostCompose\state\ea_auth.dpapi).
+    static std::wstring default_ea_auth_path();
+
     // Load cached <GameToken> from a local license file (supports "<content_id>||<token>" or raw "<token>").
     static bool load_cached_license_token(
         const std::wstring& path,
@@ -85,6 +89,9 @@ private:
     std::atomic<int64_t>   first_accept_qpc_{0};
     std::atomic<bool>      license_served_{false};
     std::atomic<bool>      license_missing_{false};
+    std::mutex             license_acq_mtx_;
+    bool                   license_acq_terminal_failed_ = false;
+    std::string            last_license_error_;
 
     std::thread            accept_thread_;
     mutable std::mutex     clients_mtx_;

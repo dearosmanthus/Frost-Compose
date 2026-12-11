@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
@@ -123,6 +125,9 @@ public sealed class LauncherSettings
 
     [JsonPropertyName("player_name")]
     public string PlayerName { get; set; } = "FrostPlayer";
+
+    [JsonPropertyName("configured_email")]
+    public string ConfiguredEmail { get; set; } = "";
 
     [JsonPropertyName("launch_args")]
     public string LaunchArgs { get; set; } = "";
@@ -555,6 +560,79 @@ public sealed class OfflineEnvironmentService
         return Path.Combine(localAppData, "FrostCompose", "licenses", $"{contentId}.lic");
     }
 
+    public static string DefaultEaDlfLicensePath(string contentId = "1026023")
+    {
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (string.IsNullOrWhiteSpace(programData))
+        {
+            return "";
+        }
+        return Path.Combine(programData, "Electronic Arts", "EA Services", "License", $"{contentId}.dlf");
+    }
+
+    public string EncryptedAuthPath => Path.Combine(StateDir, "ea_auth.dpapi");
+    public string LicenseCachePath { get; set; } = DefaultPrivateLicenseCachePath();
+
+    public static string DefaultEncryptedAuthPath()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            localAppData = Path.GetTempPath();
+        }
+        return Path.Combine(localAppData, "FrostCompose", "state", "ea_auth.dpapi");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DATA_BLOB
+    {
+        public int cbData;
+        public IntPtr pbData;
+    }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CryptProtectData(
+        ref DATA_BLOB pDataIn,
+        string? szDataDescr,
+        IntPtr pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        uint dwFlags,
+        out DATA_BLOB pDataOut);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static byte[] ProtectDpapiCurrentUser(byte[] plainBytes)
+    {
+        IntPtr inPtr = Marshal.AllocHGlobal(plainBytes.Length);
+        try
+        {
+            Marshal.Copy(plainBytes, 0, inPtr, plainBytes.Length);
+            var inBlob = new DATA_BLOB { cbData = plainBytes.Length, pbData = inPtr };
+            const uint CRYPTPROTECT_UI_FORBIDDEN = 0x1;
+            if (!CryptProtectData(ref inBlob, "FrostComposeEA", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out var outBlob))
+            {
+                throw new InvalidOperationException($"CryptProtectData failed (Win32 error {Marshal.GetLastWin32Error()})");
+            }
+            try
+            {
+                byte[] encrypted = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, encrypted, 0, outBlob.cbData);
+                return encrypted;
+            }
+            finally
+            {
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+        finally
+        {
+            Marshal.Copy(new byte[plainBytes.Length], 0, inPtr, plainBytes.Length);
+            Marshal.FreeHGlobal(inPtr);
+        }
+    }
+
     public LauncherSettings LoadSettings()
     {
         try
@@ -692,8 +770,10 @@ public sealed class OfflineEnvironmentService
             HasLsxDll = true,
             HasVanillaBackup = true,
             VanillaBackupSummary = "只读挂载游戏目录，无需备份",
-            HasLicenseCache = File.Exists(DefaultPrivateLicenseCachePath()),
-            HasConfiguredCredentials = true
+            HasLicenseCache = File.Exists(LicenseCachePath) ||
+                              (!string.IsNullOrWhiteSpace(DefaultEaDlfLicensePath()) && File.Exists(DefaultEaDlfLicensePath())),
+            HasConfiguredCredentials = File.Exists(EncryptedAuthPath) || File.Exists(DefaultEncryptedAuthPath()) || !string.IsNullOrWhiteSpace(settings.PlayerName),
+            ConfiguredEmail = settings.ConfiguredEmail ?? ""
         };
 
         var manifest = LoadInstalledDatapackManifest();
@@ -734,25 +814,20 @@ public sealed class OfflineEnvironmentService
         }
 
         snap.ForeignFiles = DetectUnmanagedForeignFiles(gameDir);
-        bool wantsOffline = string.Equals(settings.SelectedLaunchProfile, "offline", StringComparison.OrdinalIgnoreCase);
 
-        if (wantsOffline && snap.IsDatapackImported)
+        if (snap.IsDatapackImported)
         {
             snap.Mode = GameEnvironmentMode.OfflineReady;
             snap.StatusSummary = snap.HasLicenseCache
-                ? $"离线配置已就绪（{snap.DatapackDisplayName}）"
-                : $"离线配置已就绪（{snap.DatapackDisplayName}，首次运行需完成一次性 EA 本机授权缓存）";
+                ? $"离线版已就绪（{snap.DatapackDisplayName}）"
+                : $"离线版已就绪（{snap.DatapackDisplayName}，首次运行将自动获取本机授权缓存）";
             snap.NextStepHint = "可直接点击启动离线版。";
         }
         else
         {
             snap.Mode = GameEnvironmentMode.Vanilla;
-            snap.StatusSummary = snap.IsDatapackImported
-                ? $"当前为原版启动配置（{snap.Storefront}），离线数据已准备好"
-                : $"当前为原版启动配置（{snap.Storefront}）";
-            snap.NextStepHint = snap.IsDatapackImported
-                ? "可切换至离线配置以加载 Frost Compose 模组。"
-                : $"如需离线/模组模式，请从发布页（{CurrentCatalog.ReleasePageUrl}）下载数据包。";
+            snap.StatusSummary = $"已识别游戏目录（{snap.Storefront}），尚未导入离线数据包";
+            snap.NextStepHint = $"请导入离线数据包（发布页：{CurrentCatalog.ReleasePageUrl}）后启动离线版。";
         }
 
         return snap;
@@ -1099,15 +1174,79 @@ public sealed class OfflineEnvironmentService
 
     public EnvOperationResult SaveOfflineCredentials(string gameDir, string email, string password, string playerName)
     {
+        email = (email ?? "").Trim();
+        password ??= "";
         playerName = string.IsNullOrWhiteSpace(playerName) ? "FrostPlayer" : playerName.Trim();
+
         var settings = LoadSettings();
         if (!string.IsNullOrWhiteSpace(gameDir))
         {
             settings.GameDirectory = gameDir;
         }
         settings.PlayerName = playerName;
+        if (!string.IsNullOrWhiteSpace(email))
+        {
+            settings.ConfiguredEmail = email;
+        }
+
+        bool savedEaAuth = false;
+        if (!string.IsNullOrWhiteSpace(email) && !string.IsNullOrWhiteSpace(password))
+        {
+            try
+            {
+                string authPath = EncryptedAuthPath;
+                string? authDir = Path.GetDirectoryName(authPath);
+                if (!string.IsNullOrWhiteSpace(authDir)) Directory.CreateDirectory(authDir);
+                string payload = JsonSerializer.Serialize(new Dictionary<string, string>
+                {
+                    ["email"] = email,
+                    ["password"] = password
+                }, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+                byte[] plain = Encoding.UTF8.GetBytes(payload);
+                try
+                {
+                    byte[] encrypted = ProtectDpapiCurrentUser(plain);
+                    File.WriteAllBytes(authPath, encrypted);
+                    savedEaAuth = true;
+                }
+                finally
+                {
+                    Array.Clear(plain, 0, plain.Length);
+                }
+            }
+            catch (Exception ex)
+            {
+                return new EnvOperationResult(false, $"加密保存 EA 授权凭据失败：{ex.Message}");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(password) && string.IsNullOrWhiteSpace(email))
+        {
+            return new EnvOperationResult(false, "填写密码时请同时填写 EA 账号邮箱");
+        }
+
         SaveSettings(settings);
-        return new EnvOperationResult(true, $"已保存离线玩家名称（{playerName}）至 Frost Compose 配置");
+        return new EnvOperationResult(
+            true,
+            savedEaAuth
+                ? $"已加密保存 EA 授权信息与离线玩家名称（{playerName}）"
+                : $"已保存离线玩家名称（{playerName}）");
+    }
+
+    public EnvOperationResult ClearLicenseCache()
+    {
+        try
+        {
+            if (File.Exists(LicenseCachePath))
+            {
+                File.Delete(LicenseCachePath);
+                return new EnvOperationResult(true, "已清除本地 LSX 授权缓存，下次启动将自动重新获取授权");
+            }
+            return new EnvOperationResult(true, "本地无待清除的 LSX 授权缓存");
+        }
+        catch (Exception ex)
+        {
+            return new EnvOperationResult(false, $"清除授权缓存失败：{ex.Message}");
+        }
     }
 
     public EnvOperationResult QuarantineForeignFiles(string gameDir)

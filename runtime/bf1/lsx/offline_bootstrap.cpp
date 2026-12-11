@@ -231,6 +231,13 @@ NativeLsxConfig OfflineBootstrap::load_config_from_env(std::string& out_instance
     } else {
         cfg.license_cache_path = NativeLsxServer::default_license_cache_path(cfg.content_id);
     }
+
+    const std::wstring ea_auth = get_env_w(L"FC_EA_AUTH_PATH");
+    if (!ea_auth.empty()) {
+        cfg.ea_auth_path = ea_auth;
+    } else {
+        cfg.ea_auth_path = NativeLsxServer::default_ea_auth_path();
+    }
     return cfg;
 }
 

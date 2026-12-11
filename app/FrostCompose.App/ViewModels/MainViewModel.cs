@@ -43,6 +43,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private bool _polling;
     private int _targetGamePid;
+    private DateTime _lastOfflineLaunchUtc = DateTime.MinValue;
+    private bool _earlyExitChecked;
     private bool _suppressSettingsSave;
     private long _lastRuntimeLogSize = -1;
     private bool _lastRuntimeLogTruncated;
@@ -546,10 +548,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 GameEnvironmentMode.NotConfigured => "请选择《战地 1》游戏目录开始配置",
                 GameEnvironmentMode.InvalidDirectory => "所选目录中未找到 bf1.exe",
-                GameEnvironmentMode.Vanilla => EnvironmentSnapshot.IsDatapackImported
-                    ? "当前为原版，可随时切换至离线版"
-                    : "当前为原版，需先导入离线数据包",
-                GameEnvironmentMode.MixedOrIncomplete => "离线环境文件不完整，请修复或切回原版",
+                GameEnvironmentMode.Vanilla => "尚未导入离线数据包，导入后即可启动离线版",
+                GameEnvironmentMode.MixedOrIncomplete => "离线数据包不完整，请重新导入",
                 GameEnvironmentMode.OfflineReady => HasFatalModErrors
                     ? "存在模组依赖或冲突错误，请先在模组页处理"
                     : HasSemanticModConflicts
@@ -565,8 +565,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public string PrimaryActionLabel => EnvironmentSnapshot.Mode switch
     {
         GameEnvironmentMode.NotConfigured or GameEnvironmentMode.InvalidDirectory => "选择游戏目录",
-        GameEnvironmentMode.Vanilla => EnvironmentSnapshot.IsDatapackImported ? "切换至离线版" : "导入数据包",
-        GameEnvironmentMode.MixedOrIncomplete => EnvironmentSnapshot.IsDatapackImported ? "修复离线环境" : "导入数据包",
+        GameEnvironmentMode.Vanilla or GameEnvironmentMode.MixedOrIncomplete => "导入数据包",
         GameEnvironmentMode.OfflineReady => IsGameRunning ? "游戏运行中" : "启动离线版",
         _ => "开始配置"
     };
@@ -587,8 +586,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool ShowSwitchToVanilla =>
-        EnvironmentSnapshot.Mode is GameEnvironmentMode.OfflineReady or GameEnvironmentMode.MixedOrIncomplete;
+    public bool ShowSwitchToVanilla => false;
 
     public bool ShowForceLaunchAction =>
         EnvironmentSnapshot.Mode == GameEnvironmentMode.OfflineReady &&
@@ -636,7 +634,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public bool HasSavedCredentials => EnvironmentSnapshot.HasConfiguredCredentials;
-    public string CredentialsStatusText => HasSavedCredentials ? "已配置" : "未配置";
+    public string CredentialsStatusText => EnvironmentSnapshot.HasLicenseCache
+        ? (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已授权 · 已保存账号" : "已授权")
+        : (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已保存账号（启动时自动授权）" : "未授权");
 
     private bool _isAuthExpanded;
     public bool IsAuthExpanded
@@ -1008,8 +1008,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var res = _envService.SaveOfflineCredentials(GameDirectory, CredentialsEmail, password, CredentialsPlayerName);
         if (res.Ok)
         {
-            AddLog("OK", "D加密授权信息已保存至本地");
-            SetFeedback("授权信息已保存", "success");
+            AddLog("OK", res.Message);
+            SetFeedback(res.Message, "success");
             RefreshEnvironmentSnapshot(logErrors: false);
             IsAuthExpanded = false;
             return true;
@@ -1018,6 +1018,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AddLog("ERR", res.Message);
         SetFeedback(res.Message, "error");
         return false;
+    }
+
+    public void ClearLicenseCache()
+    {
+        var res = _envService.ClearLicenseCache();
+        AddLog(res.Ok ? "OK" : "ERR", res.Message);
+        SetFeedback(res.Message, res.Ok ? "success" : "error");
+        RefreshEnvironmentSnapshot(logErrors: false);
     }
 
     public async Task InstallFcmodFilesAsync(IEnumerable<string> paths)
@@ -1160,12 +1168,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             case GameEnvironmentMode.Vanilla:
             case GameEnvironmentMode.MixedOrIncomplete:
-                if (!EnvironmentSnapshot.IsDatapackImported)
-                {
-                    RequestImportDatapack?.Invoke();
-                    return;
-                }
-                await SwitchToOfflineAsync();
+                RequestImportDatapack?.Invoke();
                 return;
 
             case GameEnvironmentMode.OfflineReady:
@@ -1264,6 +1267,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             string exePath = _envService.OfflineHostExePath;
             var (expectExeSha, expectDbSha) = IsDevMode ? ("", "") : _envService.GetExpectedInstalledHashes();
+            string eaAuthFile = File.Exists(_envService.EncryptedAuthPath) ? _envService.EncryptedAuthPath : "";
             AddLog("INFO", forceLaunch ? "正在强制启动离线版（数据包隔离模式）..." : "正在启动离线版（数据包隔离模式）...");
             var res = await _launcher.LaunchAndInjectAsync(
                 exePath,
@@ -1275,7 +1279,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 playerName: EnvironmentSnapshot.ConfiguredPlayerName,
                 devMode: IsDevMode,
                 expectExeSha256: expectExeSha,
-                expectDbdataSha256: expectDbSha);
+                expectDbdataSha256: expectDbSha,
+                eaAuthFile: eaAuthFile);
 
             if (res.Ok)
             {
@@ -1289,6 +1294,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 {
                     _ipc.SetTarget(pipeMatch.Groups[1].Value);
                 }
+                _lastOfflineLaunchUtc = DateTime.UtcNow;
+                _earlyExitChecked = false;
                 AddLog("OK", "离线版已启动");
                 SetFeedback("离线版已启动", "success");
             }
@@ -1344,6 +1351,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             AddLog("WARN", "未能自动检测到游戏目录，请手动选择");
             SetFeedback("未自动找到游戏目录，请点击浏览手动选择", "warning");
+        }
+    }
+
+    private void ReportEarlyExitLicenseFailureIfAny()
+    {
+        try
+        {
+            var snap = _launcher.ReadRuntimeLogTailFast(maxLines: 80);
+            if (!snap.Exists || snap.Lines.Count == 0) return;
+
+            string? errLine = snap.Lines.LastOrDefault(l =>
+                l.Contains("online license acquisition failed", StringComparison.OrdinalIgnoreCase) ||
+                l.Contains("ERR_OFFLINE_LICENSE_MISSING", StringComparison.OrdinalIgnoreCase));
+            if (string.IsNullOrWhiteSpace(errLine)) return;
+
+            string detail = "";
+            var m = System.Text.RegularExpressions.Regex.Match(errLine, @"(?:error|detail)=([^\r\n]+)$");
+            if (m.Success) detail = m.Groups[1].Value.Trim();
+
+            string msg = string.IsNullOrEmpty(detail)
+                ? "离线启动中止：缺少本地 D 加密授权缓存，请在「D 加密授权」中填写 EA 账号密码后重试"
+                : detail.Contains("INVALID_PASSWORD", StringComparison.OrdinalIgnoreCase)
+                    ? $"离线启动中止：EA 授权被拒绝（{detail}），请检查账号密码（若开启了两步验证/无密码登录请先通过 Origin/EA 客户端激活一次）"
+                    : $"离线启动中止：EA 在线授权失败（{detail}），请检查账号密码或网络设置";
+
+            AddLog("ERR", msg);
+            SetFeedback(msg, "error");
+            IsAuthExpanded = true;
+            RefreshEnvironmentSnapshot(logErrors: false);
+        }
+        catch
+        {
+            // Ignore diagnostic log read errors
         }
     }
 
@@ -1457,6 +1497,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
                     _runtimeLoadedMods.Clear();
                     RefreshModCatalogLocal();
+                }
+
+                if (!_earlyExitChecked && _lastOfflineLaunchUtc != DateTime.MinValue &&
+                    (DateTime.UtcNow - _lastOfflineLaunchUtc).TotalSeconds is >= 1.5 and <= 45.0)
+                {
+                    _earlyExitChecked = true;
+                    ReportEarlyExitLicenseFailureIfAny();
                 }
                 return;
             }

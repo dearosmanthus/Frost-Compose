@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/factory/world_composer.hpp"
@@ -1150,6 +1151,50 @@ void test_offline_bootstrap_registry_virtualizer() {
     EXPECT_TRUE(hooks.active_hook_count() == 0);
 }
 
+void test_json_unicode_unescape() {
+    // Regression: System.Text.Json default encoder escapes +, &, ', <, >, " as \u00XX
+    const std::string payload =
+        "{\"email\":\"pilot\\u002B1@example.com\",\"password\":\"a\\u002Bb\\u0026c\\u0027d\\u003Ce\\u003Ef\\u0022g\",\"tag\":\"\\u4E2D\\u6587\"}";
+    std::string email, pass, tag;
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "email", email));
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "password", pass));
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "tag", tag));
+    EXPECT_TRUE(email == "pilot+1@example.com");
+    EXPECT_TRUE(pass == "a+b&c'd<e>f\"g");
+    EXPECT_TRUE(tag == "\xE4\xB8\xAD\xE6\x96\x87");
+}
+
+void test_ea_license_cbc_decrypt() {
+    // Encrypt a synthetic <GameToken> XML with AES-128-CBC (zero IV, zero-padded to 16B) and verify decryption
+    const std::string xml = "<License><GameToken>TOKEN_ABC_123456</GameToken></License>";
+    std::vector<uint8_t> plain(xml.begin(), xml.end());
+    while ((plain.size() % 16u) != 0u) plain.push_back(0u);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    EXPECT_TRUE(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0);
+    EXPECT_TRUE(BCryptSetProperty(
+        alg, BCRYPT_CHAINING_MODE,
+        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_CBC)),
+        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_CBC)), 0) == 0);
+    EXPECT_TRUE(BCryptGenerateSymmetricKey(
+        alg, &key, nullptr, 0,
+        const_cast<PUCHAR>(fc::bf1::lsx::kEaLicenseResponseKey.data()),
+        static_cast<ULONG>(fc::bf1::lsx::kEaLicenseResponseKey.size()), 0) == 0);
+    uint8_t iv[16]{};
+    std::vector<uint8_t> ct(plain.size());
+    ULONG out_len = 0;
+    EXPECT_TRUE(BCryptEncrypt(
+        key, plain.data(), static_cast<ULONG>(plain.size()), nullptr,
+        iv, sizeof(iv), ct.data(), static_cast<ULONG>(ct.size()), &out_len, 0) == 0);
+    BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    std::string decoded;
+    EXPECT_TRUE(fc::bf1::lsx::decrypt_ea_license_response(ct.data(), out_len, decoded));
+    EXPECT_TRUE(decoded == xml);
+}
+
 } // namespace
 
 int main() {
@@ -1174,7 +1219,9 @@ int main() {
         {"mod_ipc_routing", test_mod_ipc_routing},
         {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
         {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
-        {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer}
+        {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer},
+        {"json_unicode_unescape", test_json_unicode_unescape},
+        {"ea_license_cbc_decrypt", test_ea_license_cbc_decrypt}
     };
 
     for (const auto& c : cases) {

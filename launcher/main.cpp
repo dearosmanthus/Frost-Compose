@@ -1,6 +1,7 @@
 #include "core/conflict_solver.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <winioctl.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
@@ -858,6 +859,7 @@ struct LaunchOptions {
     std::wstring user_id;
     std::wstring language;
     std::wstring license_cache_path;
+    std::wstring ea_auth_path;
     std::wstring mods_dir_override;
     std::string  expect_exe_sha256;
     std::string  expect_dbdata_sha256;
@@ -992,6 +994,7 @@ int cmd_launch(const LaunchOptions& opt) {
     if (!opt.user_id.empty())            env_ov.emplace_back(L"FC_LSX_USER_ID", opt.user_id);
     if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
     if (!opt.license_cache_path.empty()) env_ov.emplace_back(L"FC_LICENSE_CACHE_PATH", opt.license_cache_path);
+    if (!opt.ea_auth_path.empty())       env_ov.emplace_back(L"FC_EA_AUTH_PATH", opt.ea_auth_path);
     if (!opt.mods_dir_override.empty())  env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override);
 
     std::wstring env_block = build_child_env_block(env_ov);
@@ -1216,22 +1219,28 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    (void)argc;
+    (void)argv;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc < 2) {
+        if (wargv) LocalFree(wargv);
         print_usage();
         return 1;
     }
 
     bool global_dev_mode = false;
     std::vector<std::string> args_vec;
-    args_vec.reserve(static_cast<size_t>(argc));
-    for (int i = 1; i < argc; ++i) {
-        std::string tok = argv[i];
+    args_vec.reserve(static_cast<size_t>(wargc));
+    for (int i = 1; i < wargc; ++i) {
+        std::string tok = wide_to_utf8(wargv[i]);
         if (tok == "--dev-mode" && args_vec.empty()) {
             global_dev_mode = true;
             continue;
         }
         args_vec.push_back(std::move(tok));
     }
+    LocalFree(wargv);
     if (args_vec.empty()) {
         print_usage();
         return 1;
@@ -1304,6 +1313,8 @@ int main(int argc, char** argv) {
                 opt.language = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             } else if (a == "--license-cache" && i + 1 < arg_count()) {
                 opt.license_cache_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--ea-auth-file" && i + 1 < arg_count()) {
+                opt.ea_auth_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             } else if (a == "--mods-dir" && i + 1 < arg_count()) {
                 opt.mods_dir_override = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             } else if (a == "--expect-exe-sha256" && i + 1 < arg_count()) {
