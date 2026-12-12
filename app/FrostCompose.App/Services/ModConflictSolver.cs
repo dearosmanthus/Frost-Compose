@@ -18,7 +18,9 @@ public enum ModLifecycleState
     Partial = 2,
     Yielded = 3,
     ConflictBlocked = 4,
-    Failed = 5
+    Failed = 5,
+    OutdatedMod = 6,
+    AuditBlocked = 7
 }
 
 public enum ConflictSeverity
@@ -31,11 +33,14 @@ public enum ConflictSeverity
 
 public sealed class SolverModInput
 {
+    public int SchemaVersion { get; set; } = 1;
     public string Id { get; set; } = "";
     public string Version { get; set; } = "1.0.0";
+    public string RuntimeDll { get; set; } = "";
     public string LoadStage { get; set; } = "runtime";
     public int Priority { get; set; }
     public bool Enabled { get; set; }
+    public NetworkManifestDto? Network { get; set; }
     public List<CapabilityClaimDto> Capabilities { get; set; } = [];
     public List<AssetEntryDto> Assets { get; set; } = [];
     public List<ModConstraintDto> Depends { get; set; } = [];
@@ -45,11 +50,14 @@ public sealed class SolverModInput
 
     public static SolverModInput FromManifest(ModManifestDto manifest, bool enabled) => new()
     {
+        SchemaVersion = manifest.SchemaVersion,
         Id = manifest.Id.Trim(),
         Version = string.IsNullOrWhiteSpace(manifest.Version) ? "1.0.0" : manifest.Version.Trim(),
+        RuntimeDll = (manifest.RuntimeDll ?? "").Trim(),
         LoadStage = string.IsNullOrWhiteSpace(manifest.LoadStage) ? "runtime" : manifest.LoadStage.Trim().ToLowerInvariant(),
         Priority = manifest.Priority,
         Enabled = enabled,
+        Network = manifest.Network,
         Capabilities = manifest.Capabilities ?? [],
         Assets = manifest.Assets ?? [],
         Depends = manifest.Depends ?? [],
@@ -62,10 +70,15 @@ public sealed class SolverModInput
 public sealed class ResolvedModState
 {
     public string Id { get; set; } = "";
+    public string Version { get; set; } = "1.0.0";
     public string LoadStage { get; set; } = "runtime";
     public int Priority { get; set; }
     public int LoadOrder { get; set; } = -1;
     public ModLifecycleState State { get; set; } = ModLifecycleState.Disabled;
+    public ModNetworkTier NetworkTier { get; set; } = ModNetworkTier.GameplayShared;
+    public string PackageSha256 { get; set; } = "";
+    public bool HasGameplayConfig { get; set; }
+    public string GameplayConfigSha256 { get; set; } = "";
     public string YieldedTo { get; set; } = "";
     public string Reason { get; set; } = "";
     public List<string> ClaimedResources { get; set; } = [];
@@ -123,6 +136,14 @@ public static class ModConflictSolver
         string s = (raw ?? "").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(s) || s == "*") return "*";
         return s.Contains(':') ? s : "cap:" + s;
+    }
+
+    public static string BuildAssetResourceKey(string? domain, string? target)
+    {
+        string t = (target ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(t)) return "";
+        string d = (domain ?? "").Trim().ToLowerInvariant();
+        return string.IsNullOrEmpty(d) ? "vfs:" + t : $"vfs:{d}/{t}";
     }
 
     public static (int Major, int Minor, int Patch) ParseSemVer(string? version)
@@ -287,8 +308,9 @@ public static class ModConflictSolver
         }
         foreach (var asset in mod.Assets)
         {
-            if (string.IsNullOrWhiteSpace(asset.Target)) continue;
-            list.Add(("vfs:" + asset.Target.Trim().ToLowerInvariant(), ModAccessMode.Replace));
+            string key = BuildAssetResourceKey(asset.Domain, asset.Target);
+            if (string.IsNullOrEmpty(key)) continue;
+            list.Add((key, ModAccessMode.Replace));
         }
         return list;
     }
@@ -359,23 +381,73 @@ public static class ModConflictSolver
             string key = m.Id.ToLowerInvariant();
             if (byLowerId.ContainsKey(key)) continue;
             byLowerId[key] = m;
-            var claims = ExtractClaims(m);
+
+            var audit = ModAuditService.AuditManifest(m);
             var st = new ResolvedModState
             {
                 Id = m.Id,
+                Version = string.IsNullOrWhiteSpace(m.Version) ? "1.0.0" : m.Version,
                 LoadStage = string.IsNullOrWhiteSpace(m.LoadStage) ? "runtime" : m.LoadStage.ToLowerInvariant(),
                 Priority = m.Priority,
                 LoadOrder = -1,
                 State = m.Enabled ? ModLifecycleState.Active : ModLifecycleState.Disabled,
-                ClaimedResources = claims.Select(c => c.Key).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
+                NetworkTier = audit.NetworkTier
             };
+
+            if (m.Enabled)
+            {
+                if (audit.Outdated)
+                {
+                    st.State = ModLifecycleState.OutdatedMod;
+                    st.Reason = audit.Reason;
+                    result.Diagnostics.Add(new ConflictDiagnostic
+                    {
+                        Severity = ConflictSeverity.Fatal,
+                        Kind = "outdated_mod",
+                        ModA = m.Id,
+                        Resource = "schema:v3",
+                        ActionTaken = "blocked",
+                        Message = $"{m.Id}: {audit.Reason}"
+                    });
+                }
+                else if (audit.AuditViolation)
+                {
+                    st.State = ModLifecycleState.AuditBlocked;
+                    st.Reason = audit.Reason;
+                    result.Diagnostics.Add(new ConflictDiagnostic
+                    {
+                        Severity = ConflictSeverity.Fatal,
+                        Kind = "manifest_audit_violation",
+                        ModA = m.Id,
+                        Resource = "audit:payload",
+                        ActionTaken = "blocked",
+                        Message = $"{m.Id}: {audit.Reason}"
+                    });
+                }
+                else
+                {
+                    var claims = ExtractClaims(m);
+                    st.ClaimedResources = claims
+                        .Select(c => c.Key)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+            }
+            else if (audit.Outdated || audit.AuditViolation)
+            {
+                st.Reason = audit.Reason;
+            }
+
             stateByLowerId[key] = st;
             result.Mods.Add(st);
         }
 
         // Pass 1: Yield resolution (compatible_with mode == "yield")
         var yieldTargets = new Dictionary<string, (SolverModInput Target, CompatWaiverDto Waiver)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var mod in sortedInputs.Where(m => m.Enabled).OrderBy(m => m, Comparer<SolverModInput>.Create(CompareModPriorityId)))
+        foreach (var mod in sortedInputs
+            .Where(m => m.Enabled && stateByLowerId.TryGetValue(m.Id.ToLowerInvariant(), out var curSt) && curSt.State == ModLifecycleState.Active)
+            .OrderBy(m => m, Comparer<SolverModInput>.Create(CompareModPriorityId)))
         {
             var replaceKeys = ExtractClaims(mod)
                 .Where(c => c.Mode == ModAccessMode.Replace)
@@ -388,6 +460,7 @@ public static class ModConflictSolver
                 if (!string.Equals(w.Mode?.Trim(), "yield", StringComparison.OrdinalIgnoreCase)) continue;
                 string targetKey = (w.Mod ?? "").Trim().ToLowerInvariant();
                 if (!byLowerId.TryGetValue(targetKey, out var targetMod) || !targetMod.Enabled) continue;
+                if (!stateByLowerId.TryGetValue(targetKey, out var targetSt) || targetSt.State != ModLifecycleState.Active) continue;
                 if (string.Equals(targetMod.Id, mod.Id, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!MatchesVersionRange(targetMod.Version, w.Version)) continue;
 

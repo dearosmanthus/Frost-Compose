@@ -94,6 +94,7 @@ $CoreSources = @(
     "runtime\core\hook_hub.cpp",
     "runtime\core\vtable_hook.cpp",
     "runtime\core\ipc_server.cpp",
+    "runtime\core\mod_audit.cpp",
     "runtime\core\conflict_solver.cpp",
     "runtime\core\inline_hook.cpp",
     "runtime\core\resource_registry.cpp"
@@ -107,13 +108,17 @@ foreach ($src in $CoreSources) {
     $CoreObjs += $fullObj
 }
 
-Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, World, Factory, Assets & Camera layers)..."
+Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets & Camera layers)..."
 $Bf1Sources = @(
     "runtime\bf1\typeinfo\typeinfo_scanner.cpp",
+    "runtime\bf1\settings\settings_service.cpp",
     "runtime\bf1\world\world_service.cpp",
     "runtime\bf1\factory\world_composer.cpp",
     "runtime\bf1\assets\asset_composer.cpp",
-    "runtime\bf1\camera\camera_controller.cpp"
+    "runtime\bf1\camera\camera_controller.cpp",
+    "runtime\bf1\lsx\lsx_crypto.cpp",
+    "runtime\bf1\lsx\native_lsx_server.cpp",
+    "runtime\bf1\lsx\offline_bootstrap.cpp"
 )
 $Bf1Objs = @()
 foreach ($src in $Bf1Sources) {
@@ -142,18 +147,19 @@ foreach ($src in $RuntimeSources) {
     $RuntimeObjs += $fullObj
 }
 $RuntimeDll = Join-Path $BuildDir "fc_runtime.dll"
-Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-o", $RuntimeDll))
+Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lcrypt32", "-lwinhttp", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $RuntimeDll))
 
 Write-Host "[5/6] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
 $LauncherExe = Join-Path $BuildDir "fc_launcher.exe"
 $ConflictSolverObj = Join-Path $ObjDir "runtime_core_conflict_solver.cpp.o"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj) + $StaticLinkFlags + @("-lbcrypt", "-o", $LauncherExe))
+$ModAuditObj = Join-Path $ObjDir "runtime_core_mod_audit.cpp.o"
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj) + $StaticLinkFlags + @("-lbcrypt", "-lshell32", "-o", $LauncherExe))
 
 Write-Host "[6/6] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"
 $TestSrc = Join-Path $RepoRoot "tests\core_tests.cpp"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-o", $TestExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lcrypt32", "-lwinhttp", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $TestExe))
 
 $DummyExe = Join-Path $BuildDir "fc_dummy_host.exe"
 $DummySrc = Join-Path $RepoRoot "tests\dummy_host.cpp"

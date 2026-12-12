@@ -15,7 +15,9 @@ extern "C" {
  */
 
 #define FC_SDK_ABI_VERSION_1 1u
-#define FC_SDK_ABI_VERSION   2u
+#define FC_SDK_ABI_VERSION_2 2u
+#define FC_SDK_ABI_VERSION   3u
+#define FC_SDK_MANIFEST_SCHEMA_VERSION 3u
 
 typedef enum FcResult {
     FC_OK                   = 0,
@@ -46,8 +48,18 @@ typedef enum FcModRuntimeState {
     FC_MOD_STATE_PARTIAL          = 1,
     FC_MOD_STATE_YIELDED          = 2,
     FC_MOD_STATE_CONFLICT_BLOCKED = 3,
-    FC_MOD_STATE_FAILED           = 4
+    FC_MOD_STATE_FAILED           = 4,
+    FC_MOD_STATE_OUTDATED         = 5,
+    FC_MOD_STATE_AUDIT_BLOCKED    = 6
 } FcModRuntimeState;
+
+/* Objective multiplayer consistency tier computed by Frost Compose ModAudit */
+typedef enum FcNetworkTier {
+    FC_NET_TIER_VERIFIED_VISUAL = 0,
+    FC_NET_TIER_SERVER_ONLY     = 1,
+    FC_NET_TIER_GAMEPLAY_SHARED = 2,
+    FC_NET_TIER_OPAQUE_CODE     = 3
+} FcNetworkTier;
 
 /* Structured conflict detail returned by claim_resource / hook_inline on FC_ERR_CONFLICT (v2) */
 typedef struct FcConflictInfo {
@@ -100,6 +112,59 @@ typedef struct FcRayCastHit {
 
 /* Engine-thread per-frame callback (invoked on GameRenderer frame hook). */
 typedef void (*FcFrameCallback)(float dt_seconds, void* user_data);
+
+/* Short one-shot task executed on a safe engine tick/render thread. */
+typedef void (*FcEngineTaskCallback)(void* user_data);
+
+/* Mod-scoped Named Pipe JSON-RPC handler ("mod:<mod_id>.<method>"). */
+typedef FcResult (*FcModIpcCallback)(
+    const char* method,
+    const char* params_json_utf8,
+    char*       out_result_json_utf8,
+    size_t      out_result_cap,
+    size_t*     out_result_len,
+    void*       user_data
+);
+
+/* Audited runtime mod record + deterministic SHA-256 package fingerprint (ABI v3). */
+typedef struct FcModAuditRecord {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    char     mod_id[64];
+    char     version[32];
+    uint32_t network_tier;        /* FcNetworkTier */
+    uint32_t runtime_state;       /* FcModRuntimeState */
+    uint8_t  package_sha256[32];
+    uint32_t has_gameplay_config;
+    uint8_t  gameplay_config_sha256[32];
+} FcModAuditRecord;
+
+/* Read-only Frostbite RTTI TypeInfo metadata view (ABI v3). */
+typedef struct FcTypeInfoView {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t type_info_va;
+    uint64_t info_data_va;
+    uint64_t super_va;
+    uint64_t default_instance_va;
+    uint32_t total_size;
+    uint32_t class_id;
+    uint32_t field_count;
+    uint32_t is_class;
+    char     name[128];
+    char     super_name[128];
+} FcTypeInfoView;
+
+/* Read-only Frostbite RTTI FieldInfo metadata view (ABI v3). */
+typedef struct FcFieldInfoView {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t offset;
+    uint32_t flags;
+    uint64_t field_type_va;
+    char     name[128];
+    char     field_type_name[128];
+} FcFieldInfoView;
 
 /* Host service table passed to external/local C-ABI mod DLLs at fc_mod_init(). */
 typedef struct FcHostApi {
@@ -155,6 +220,37 @@ typedef struct FcHostApi {
     uint32_t (*is_mod_enabled)(const char* mod_id);
     uint32_t (*is_resource_claimed)(const char* resource_key, char* out_owner_buf, size_t out_owner_cap);
     FcResult (*set_mod_runtime_state)(const char* mod_id, uint32_t state, const char* reason);
+
+    /* ---- ABI v3 extensions (Frost Compose v0.2 platform primitives) ---- */
+
+    /* Mod-scoped Named Pipe IPC routing ("mod:<mod_id>.<method_name>") */
+    FcResult (*register_ipc_handler)(
+        const char*      mod_id,
+        const char*      method_name,
+        FcModIpcCallback cb,
+        void*            user_data
+    );
+    FcResult (*unregister_ipc_handler)(const char* mod_id, const char* method_name);
+
+    /* Query audited mod manifest list & deterministic SHA-256 fingerprints */
+    FcResult (*get_loaded_mods_manifest)(
+        FcModAuditRecord* out_records,
+        size_t            capacity,
+        size_t*           out_count
+    );
+
+    /* Generic Frostbite RTTI & SettingsManager reflection primitives */
+    FcResult (*find_type_info)(const char* type_name, FcTypeInfoView* out_view);
+    FcResult (*find_type_field)(const char* type_name, const char* field_name, FcFieldInfoView* out_field);
+    FcResult (*get_settings_object)(const char* settings_type_name, void** out_instance);
+
+    /* Dispatch short task onto a safe engine thread (optional synchronous wait) */
+    FcResult (*enqueue_engine_task)(
+        FcEngineTaskCallback fn,
+        void*                user_data,
+        uint32_t             wait_for_completion,
+        uint32_t             timeout_ms
+    );
 } FcHostApi;
 
 #if defined(_WIN32)

@@ -13,6 +13,20 @@ public sealed class ModConfigContext
     public Func<string, object?, Task<(bool Ok, string RawJson, string Error)>> SendIpcAsync { get; init; }
         = (_, _) => Task.FromResult((false, "", "IPC unavailable"));
     public Action<string, string> Log { get; init; } = (_, _) => { };
+
+    /// <summary>
+    /// Invokes a mod-scoped Named Pipe JSON-RPC handler registered via FcHostApi::register_ipc_handler
+    /// (automatically routed to "mod:&lt;mod_id&gt;.&lt;methodName&gt;").
+    /// </summary>
+    public Task<(bool Ok, string RawJson, string Error)> InvokeModIpcAsync(string methodName, object? parameters = null)
+    {
+        if (string.IsNullOrWhiteSpace(methodName))
+        {
+            return Task.FromResult((false, "", "methodName cannot be empty"));
+        }
+        string fullMethod = $"mod:{ModId.Trim().ToLowerInvariant()}.{methodName.Trim()}";
+        return SendIpcAsync(fullMethod, parameters);
+    }
 }
 
 public sealed record ModConfigSaveResult(bool Ok, string Message);

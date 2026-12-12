@@ -58,6 +58,11 @@ public partial class HomePage : UserControl
         }
     }
 
+    private void ClearLicenseCache_Click(object sender, RoutedEventArgs e)
+    {
+        Vm?.ClearLicenseCache();
+    }
+
     private void OpenModsPage_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is not null)

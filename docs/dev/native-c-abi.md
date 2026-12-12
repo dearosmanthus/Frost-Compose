@@ -1,4 +1,4 @@
-# 原生 C11 ABI（`fc_sdk.h` v2）开发指南
+# 原生 C11 ABI（`fc_sdk.h` v3）开发指南
 
 > 头文件：[`docs/dev/api/native/fc_sdk.h`](./api/native/fc_sdk.h)（同步自 [`runtime/sdk/fc_sdk.h`](../../runtime/sdk/fc_sdk.h)）  
 > 常量与结构体大小在构建测试中通过 [`tests/sdk_c11_check.c`](../../tests/sdk_c11_check.c) 进行编译期静态断言验证。
@@ -8,7 +8,7 @@
 ## 1. ABI 边界规则
 
 - 纯 **C11 兼容**（可在 `.c` 或 `.cpp` 中包含，边界上严禁传递 `std::string`、`std::vector`、C++ 异常或跨模块堆指针）。
-- `FC_SDK_ABI_VERSION_1 = 1u`，当前版本 `FC_SDK_ABI_VERSION = 2u`。
+- `FC_SDK_ABI_VERSION_1 = 1u`，`FC_SDK_ABI_VERSION_2 = 2u`，当前版本 **`FC_SDK_ABI_VERSION = 3u`**（Frost Compose `v0.2` 要求严格匹配 ABI v3）。
 - 所有带版本结构体均以 `uint32_t struct_size;` 和 `uint32_t abi_version;` 开头。
 - 模组 DLL 导出以下两个 C 符号（使用 `FC_MOD_EXPORT` 宏）：
 
@@ -127,10 +127,23 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
    - 宿主统一维护 2 页 RX/RW 近址跳板池与外部字节完整性审计，无需各模组自建内存分配器或 Detours/MinHook 副本。
    - 使用 `FC_ACCESS_LAYER` 在同一函数地址安装多层 Hook 时，非 LIFO 卸载依然安全。
 
-3. **启动探测与五态报告**
+3. **启动探测与状态报告**
    - `uint32_t is_mod_enabled(const char* mod_id)`：探测另一模组是否启用。
    - `uint32_t is_resource_claimed(const char* resource_key, char* out_owner_buf, size_t out_owner_cap)`：探测资源当前是否已被在先模组占位。
    - `FcResult set_mod_runtime_state(const char* mod_id, FcModRuntimeState state, const char* reason)`：当探测到可退让或部分降级场景时显式汇报 `FC_MOD_STATE_PARTIAL` 或 `FC_MOD_STATE_YIELDED`。
+
+### 3.4 平台通用原语（ABI v3 / Frost Compose `v0.2`）
+
+1. **模组私有 IPC 路由（`register_ipc_handler` / `unregister_ipc_handler`）**
+   - 注册到命名空间 `mod:<mod_id>.<method_name>`，桌面端 Tier-2 WPF UI 可直接通过 `ModConfigContext.InvokeModIpcAsync(methodName, params)` 实时双向通信。
+   - 模组卸载或 `fc_mod_init()` 失败回滚时，宿主自动清空该模组注册的全部 IPC 路由。
+2. **客观审计清单与确定性 SHA-256 指纹（`get_loaded_mods_manifest`）**
+   - 返回每个已启用模组的 `FcModAuditRecord`（含客观推导的 `FcNetworkTier`：`VERIFIED_VISUAL` / `SERVER_ONLY` / `GAMEPLAY_SHARED` / `OPAQUE_CODE`，以及 `package_sha256[32]` 与可选 `gameplay_config_sha256[32]`）。
+3. **通用 RTTI 与 `SettingsManager` 反射查询**
+   - `find_type_info(type_name, &FcTypeInfoView)` / `find_type_field(type_name, field_name, &FcFieldInfoView)`
+   - `get_settings_object(settings_type_name, &void*)`（基于 SEH 遍历 `g_SettingsManager`，获取任意活跃 `SystemSettings` 实时实例指针）。
+4. **安全引擎线程短任务派发（`enqueue_engine_task`）**
+   - 从 IPC 线程或后台线程向安全引擎线程派发短任务，可选同步等待与超时控制。
 
 ---
 

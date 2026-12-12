@@ -1,5 +1,6 @@
 #include "core/conflict_solver.hpp"
 #include "core/json_mini.hpp"
+#include "core/mod_audit.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -115,9 +116,9 @@ std::vector<ClaimPair> extract_claims(const ModManifest& mod) {
         out.push_back({normalize_resource_key(t), parse_access_mode(cap.mode)});
     }
     for (const auto& asset : mod.assets) {
-        const std::string t = trim_ascii(asset.target);
-        if (t.empty()) continue;
-        out.push_back({"vfs:" + to_lower_ascii(t), AccessMode::Replace});
+        const std::string key = build_asset_resource_key(asset.domain, asset.target);
+        if (key.empty()) continue;
+        out.push_back({key, AccessMode::Replace});
     }
     return out;
 }
@@ -209,6 +210,16 @@ const char* access_mode_to_string(AccessMode mode) noexcept {
     return "layer";
 }
 
+const char* network_tier_to_string(NetworkTier tier) noexcept {
+    switch (tier) {
+        case NetworkTier::VerifiedVisual: return "verified_visual";
+        case NetworkTier::ServerOnly:     return "server_only";
+        case NetworkTier::GameplayShared: return "gameplay_shared";
+        case NetworkTier::OpaqueCode:     return "opaque_code";
+    }
+    return "gameplay_shared";
+}
+
 const char* lifecycle_state_to_string(LifecycleState state) noexcept {
     switch (state) {
         case LifecycleState::Disabled:        return "disabled";
@@ -217,6 +228,8 @@ const char* lifecycle_state_to_string(LifecycleState state) noexcept {
         case LifecycleState::Yielded:         return "yielded";
         case LifecycleState::ConflictBlocked: return "conflict_blocked";
         case LifecycleState::Failed:          return "failed";
+        case LifecycleState::OutdatedMod:     return "outdated_mod";
+        case LifecycleState::AuditBlocked:    return "audit_blocked";
     }
     return "failed";
 }
@@ -236,6 +249,14 @@ std::string normalize_resource_key(std::string_view raw) {
     if (s.empty() || s == "*") return "*";
     if (s.find(':') != std::string::npos) return s;
     return "cap:" + s;
+}
+
+std::string build_asset_resource_key(std::string_view domain, std::string_view target) {
+    const std::string t = to_lower_ascii(trim_ascii(target));
+    if (t.empty()) return {};
+    const std::string d = to_lower_ascii(trim_ascii(domain));
+    if (d.empty()) return "vfs:" + t;
+    return "vfs:" + d + "/" + t;
 }
 
 int compare_semver(std::string_view a, std::string_view b) {
@@ -305,6 +326,7 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
     fc::json::extract_string_param(json_text, "version", out.version);
     if (trim_ascii(out.version).empty()) out.version = "1.0.0";
     fc::json::extract_string_param(json_text, "runtime_dll", out.runtime_dll);
+    fc::json::extract_string_param(json_text, "config_file", out.config_file);
     fc::json::extract_string_param(json_text, "load_stage", out.load_stage);
     out.load_stage = to_lower_ascii(trim_ascii(out.load_stage));
     if (out.load_stage.empty()) out.load_stage = "runtime";
@@ -317,6 +339,19 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
 
     parse_string_array_param(json_text, "rules", out.rules);
     parse_string_array_param(json_text, "load_after", out.load_after);
+
+    // network (v3 required metadata)
+    std::string net_raw;
+    if (fc::json::extract_raw_param(json_text, "network", net_raw)) {
+        size_t np = 0;
+        fc::json::detail::skip_ws(net_raw, np);
+        if (np < net_raw.size() && net_raw[np] == '{') {
+            out.network.present = true;
+            fc::json::extract_string_param(net_raw, "side", out.network.side);
+            fc::json::extract_string_param(net_raw, "scope", out.network.scope);
+            fc::json::extract_bool_param(net_raw, "sync_config", out.network.sync_config);
+        }
+    }
 
     // capabilities
     std::string arr_raw;
@@ -345,6 +380,7 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
                 fc::json::extract_string_param(elem, "path", a.path);
                 fc::json::extract_string_param(elem, "kind", a.kind);
                 if (a.kind.empty()) a.kind = "overlay";
+                fc::json::extract_string_param(elem, "domain", a.domain);
                 fc::json::extract_string_param(elem, "target", a.target);
                 out.assets.push_back(std::move(a));
             }
@@ -503,16 +539,52 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
 
         ResolvedModState st{};
         st.id = m.id;
+        st.version = m.version;
         st.load_stage = m.load_stage;
         st.priority = m.priority;
         st.load_order = -1;
         st.state = m.enabled ? LifecycleState::Active : LifecycleState::Disabled;
 
-        std::set<std::string> claim_set;
-        for (const auto& c : extract_claims(m)) {
-            claim_set.insert(c.key);
+        const auto audit_res = fc::audit::audit_mod_manifest(m);
+        st.network_tier = audit_res.network_tier;
+
+        if (m.enabled) {
+            if (audit_res.outdated) {
+                st.state = LifecycleState::OutdatedMod;
+                st.reason = audit_res.reason;
+                res.diagnostics.push_back(Diagnostic{
+                    Severity::Fatal,
+                    "outdated_mod",
+                    m.id,
+                    "",
+                    "schema:v3",
+                    "blocked",
+                    m.id + ": " + audit_res.reason
+                });
+            } else if (audit_res.audit_violation) {
+                st.state = LifecycleState::AuditBlocked;
+                st.reason = audit_res.reason;
+                res.diagnostics.push_back(Diagnostic{
+                    Severity::Fatal,
+                    "manifest_audit_violation",
+                    m.id,
+                    "",
+                    "audit:payload",
+                    "blocked",
+                    m.id + ": " + audit_res.reason
+                });
+            } else {
+                std::set<std::string> claim_set;
+                for (const auto& c : extract_claims(m)) {
+                    claim_set.insert(c.key);
+                }
+                st.claimed_resources.assign(claim_set.begin(), claim_set.end());
+            }
+        } else {
+            if (audit_res.outdated || audit_res.audit_violation) {
+                st.reason = audit_res.reason;
+            }
         }
-        st.claimed_resources.assign(claim_set.begin(), claim_set.end());
 
         res.mods.push_back(std::move(st));
         unique_inputs.push_back(std::move(m));
@@ -527,7 +599,9 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
 
     std::vector<size_t> enabled_by_prio;
     for (size_t i = 0; i < unique_inputs.size(); ++i) {
-        if (unique_inputs[i].enabled) enabled_by_prio.push_back(i);
+        if (unique_inputs[i].enabled && res.mods[i].state == LifecycleState::Active) {
+            enabled_by_prio.push_back(i);
+        }
     }
     std::sort(enabled_by_prio.begin(), enabled_by_prio.end(), [&](size_t a, size_t b) {
         return mod_priority_less(unique_inputs[a], unique_inputs[b]);
@@ -546,7 +620,7 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
             auto it = index_by_lower.find(target_key);
             if (it == index_by_lower.end()) continue;
             const size_t tidx = it->second;
-            if (tidx == idx || !unique_inputs[tidx].enabled) continue;
+            if (tidx == idx || res.mods[tidx].state != LifecycleState::Active) continue;
             if (!matches_version_range(unique_inputs[tidx].version, w.version)) continue;
 
             bool covers_all = true;
@@ -896,10 +970,15 @@ std::string format_diagnostics_json(const ResolutionResult& res, std::string_vie
         const auto& m = res.mods[i];
         oss << (i == 0 ? "" : ",")
             << "{\"id\":" << fc::json::quote(m.id)
+            << ",\"version\":" << fc::json::quote(m.version)
             << ",\"stage\":" << fc::json::quote(m.load_stage)
             << ",\"priority\":" << m.priority
             << ",\"load_order\":" << m.load_order
             << ",\"state\":" << fc::json::quote(lifecycle_state_to_string(m.state))
+            << ",\"network_tier\":" << fc::json::quote(network_tier_to_string(m.network_tier))
+            << ",\"package_sha256\":" << fc::json::quote(m.package_sha256)
+            << ",\"has_gameplay_config\":" << (m.has_gameplay_config ? "true" : "false")
+            << ",\"gameplay_config_sha256\":" << fc::json::quote(m.gameplay_config_sha256)
             << ",\"yielded_to\":" << fc::json::quote(m.yielded_to)
             << ",\"reason\":" << fc::json::quote(m.reason)
             << ",\"claimed_resources\":[";

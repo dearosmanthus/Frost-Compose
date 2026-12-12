@@ -1,10 +1,13 @@
 #include "core/conflict_solver.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
+#include <winioctl.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -75,56 +78,9 @@ DWORD find_process_by_name(const std::wstring& name_or_path) {
     return pid;
 }
 
-DWORD find_child_process_by_parent(DWORD parent_pid, const std::wstring& exe_filename) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    DWORD found = 0;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (pe.th32ParentProcessID == parent_pid &&
-                pe.th32ProcessID != parent_pid &&
-                iequals_w(pe.szExeFile, exe_filename)) {
-                found = pe.th32ProcessID;
-                break;
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return found;
-}
-
-bool is_process_alive(DWORD pid) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return false;
-    DWORD code = 0;
-    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
-    CloseHandle(h);
-    return alive;
-}
-
-HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename, DWORD* out_last_err = nullptr) {
-    if (out_last_err) *out_last_err = ERROR_SUCCESS;
-    HANDLE snap = INVALID_HANDLE_VALUE;
-    DWORD last_err = ERROR_SUCCESS;
-    for (int attempt = 0; attempt < 25; ++attempt) {
-        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-        if (snap != INVALID_HANDLE_VALUE) {
-            last_err = ERROR_SUCCESS;
-            break;
-        }
-        last_err = GetLastError();
-        if (last_err != ERROR_BAD_LENGTH && last_err != ERROR_PARTIAL_COPY) {
-            break;
-        }
-        Sleep(10);
-    }
-    if (snap == INVALID_HANDLE_VALUE) {
-        if (out_last_err) *out_last_err = last_err;
-        return nullptr;
-    }
+HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
 
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
@@ -139,17 +95,6 @@ HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename, DWORD* o
     }
     CloseHandle(snap);
     return found;
-}
-
-bool get_process_exit_code_if_exited(DWORD pid, DWORD& out_exit_code) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return false;
-    DWORD code = 0;
-    const bool ok = GetExitCodeProcess(h, &code) != FALSE;
-    CloseHandle(h);
-    if (!ok || code == STILL_ACTIVE) return false;
-    out_exit_code = code;
-    return true;
 }
 
 bool read_exact(HANDLE h, void* buf, uint32_t len) {
@@ -256,68 +201,30 @@ int cmd_attach(DWORD pid, const std::wstring& dll_path_in) {
         return 1;
     }
 
-    HMODULE loaded = nullptr;
-    DWORD remote_rc = 0;
-    DWORD snap_err = ERROR_SUCCESS;
-
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt > 0) {
-            Sleep(50);
-            loaded = find_remote_module(pid, dll_name, &snap_err);
-            if (loaded) break;
-        }
-
-        HANDLE hThread = CreateRemoteThread(
-            hProc, nullptr, 0,
-            reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
-            remote_mem, 0, nullptr);
-        if (!hThread) {
-            std::cerr << "[ERROR] CreateRemoteThread failed (GetLastError=" << GetLastError() << ")\n";
-            VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
-            return 1;
-        }
-
-        const DWORD wait_rc = WaitForSingleObject(hThread, 10000);
-        remote_rc = 0;
-        if (wait_rc == WAIT_OBJECT_0) {
-            GetExitCodeThread(hThread, &remote_rc);
-        }
-        CloseHandle(hThread);
-
-        if (wait_rc != WAIT_OBJECT_0) {
-            VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
-            std::cerr << "[ERROR] Timed out waiting for remote LoadLibraryW in PID " << pid << "\n";
-            return 1;
-        }
-
-        for (int poll = 0; poll < 4; ++poll) {
-            loaded = find_remote_module(pid, dll_name, &snap_err);
-            if (loaded || !is_process_alive(pid)) break;
-            Sleep(15);
-        }
-        if (loaded || !is_process_alive(pid) || remote_rc != 0) {
-            break;
-        }
+    HANDLE hThread = CreateRemoteThread(
+        hProc, nullptr, 0,
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
+        remote_mem, 0, nullptr);
+    if (!hThread) {
+        std::cerr << "[ERROR] CreateRemoteThread failed (GetLastError=" << GetLastError() << ")\n";
+        VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+        CloseHandle(hProc);
+        return 1;
     }
 
+    const DWORD wait_rc = WaitForSingleObject(hThread, 10000);
+    CloseHandle(hThread);
     VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
     CloseHandle(hProc);
 
+    if (wait_rc != WAIT_OBJECT_0) {
+        std::cerr << "[ERROR] Timed out waiting for remote LoadLibraryW\n";
+        return 1;
+    }
+
+    HMODULE loaded = find_remote_module(pid, dll_name);
     if (!loaded) {
-        DWORD proc_exit = 0;
-        if (get_process_exit_code_if_exited(pid, proc_exit)) {
-            std::cerr << "[ERROR] Target PID " << pid << " exited during LoadLibraryW (exit_code=0x"
-                      << std::hex << proc_exit << std::dec << ")\n";
-        } else if (remote_rc == 0) {
-            std::cerr << "[ERROR] Remote LoadLibraryW returned NULL in PID " << pid
-                      << " (blocked by antivirus/security software, loader lock, or missing dependency)\n";
-        } else {
-            std::cerr << "[ERROR] Remote LoadLibraryW returned 0x" << std::hex << remote_rc << std::dec
-                      << " but module is not present in PID " << pid
-                      << " (snapshot_err=" << snap_err << ")\n";
-        }
+        std::cerr << "[ERROR] Remote LoadLibraryW returned but module is not present in PID " << pid << "\n";
         return 1;
     }
 
@@ -379,14 +286,22 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     return 1;
 }
 
-fc::conflict::ResolutionResult resolve_mods_prelaunch(const std::wstring& runtime_dll_path, bool force_launch) {
+fc::conflict::ResolutionResult resolve_mods_prelaunch(
+    const std::wstring& runtime_dll_path,
+    const std::wstring& mods_dir_override,
+    bool force_launch) {
     std::error_code ec;
     std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
     if (ec) rt = std::filesystem::path(runtime_dll_path);
     const std::filesystem::path rt_dir = rt.parent_path();
-    std::filesystem::path mods_dir = rt_dir / L"mods";
-    if (!std::filesystem::exists(mods_dir, ec)) {
-        mods_dir = rt_dir / L".." / L"mods";
+    std::filesystem::path mods_dir;
+    if (!mods_dir_override.empty()) {
+        mods_dir = std::filesystem::path(mods_dir_override);
+    } else {
+        mods_dir = rt_dir / L"mods";
+        if (!std::filesystem::exists(mods_dir, ec)) {
+            mods_dir = rt_dir / L".." / L"mods";
+        }
     }
 
     auto read_text = [](const std::filesystem::path& path, std::string& out) -> bool {
@@ -447,56 +362,463 @@ fc::conflict::ResolutionResult resolve_mods_prelaunch(const std::wstring& runtim
     return fc::conflict::solve_mod_graph(manifests, force_launch);
 }
 
-bool plan_has_active_capability(const fc::conflict::ResolutionResult& plan, std::string_view cap_key) {
-    const std::string norm = fc::conflict::normalize_resource_key(cap_key);
-    for (const auto& m : plan.mods) {
-        if (m.state != fc::conflict::LifecycleState::Active && m.state != fc::conflict::LifecycleState::Partial) {
-            continue;
-        }
-        for (const auto& c : m.claimed_resources) {
-            if (fc::conflict::to_lower_ascii(c) == norm) return true;
+bool compute_file_sha256_lower(const std::wstring& file_path, std::string& out_hex) {
+    out_hex.clear();
+    HANDLE hFile = CreateFileW(file_path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD obj_size = 0, cb = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_size),
+                              sizeof(obj_size), &cb, 0) == 0) {
+            std::vector<UCHAR> obj(obj_size);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), obj_size, nullptr, 0, 0) == 0) {
+                std::vector<UCHAR> buf(1024 * 1024);
+                DWORD got = 0;
+                bool hash_ok = true;
+                while (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got > 0) {
+                    if (BCryptHashData(hHash, buf.data(), got, 0) != 0) {
+                        hash_ok = false;
+                        break;
+                    }
+                }
+                UCHAR digest[32]{};
+                if (hash_ok && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    char hex[65]{};
+                    for (size_t i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+                    out_hex.assign(hex, 64);
+                    ok = true;
+                }
+            }
         }
     }
-    return false;
+    if (hHash) BCryptDestroyHash(hHash);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    CloseHandle(hFile);
+    return ok;
 }
 
-void ensure_offline_origin_env_defaults() {
-    auto set_if_missing = [](const wchar_t* key, const wchar_t* val) {
-        wchar_t buf[64]{};
-        if (GetEnvironmentVariableW(key, buf, static_cast<DWORD>(std::size(buf))) == 0) {
-            SetEnvironmentVariableW(key, val);
+std::string to_lower_ascii_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Helpers for JSON trusted datapack release lookup (no hardcoded release digests).
+bool is_valid_sha256_hex(const std::string& s) {
+    if (s.size() != 64u) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+struct TrustedReleasePair {
+    std::string exe_sha;
+    std::string dbdata_sha;
+};
+
+std::string extract_json_string_field_in_range(
+    const std::string& raw, size_t start, size_t end, const char* field_name) {
+    const std::string needle = std::string("\"") + field_name + "\"";
+    const size_t k = raw.find(needle, start);
+    if (k == std::string::npos || k >= end) return {};
+    const size_t colon = raw.find(':', k + needle.size());
+    if (colon == std::string::npos || colon >= end) return {};
+    const size_t q1 = raw.find('"', colon + 1);
+    if (q1 == std::string::npos || q1 >= end) return {};
+    const size_t q2 = raw.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 >= end) return {};
+    return to_lower_ascii_str(raw.substr(q1 + 1, q2 - q1 - 1));
+}
+
+std::vector<TrustedReleasePair> load_trusted_release_digests(
+    const std::filesystem::path& exe_dir, std::string& out_source_path) {
+    std::vector<TrustedReleasePair> pairs;
+    wchar_t mod_buf[MAX_PATH * 4]{};
+    const DWORD mod_len = GetModuleFileNameW(nullptr, mod_buf, static_cast<DWORD>(std::size(mod_buf)));
+    const std::filesystem::path launcher_dir =
+        (mod_len > 0 && mod_len < std::size(mod_buf))
+            ? std::filesystem::path(std::wstring(mod_buf, mod_len)).parent_path()
+            : std::filesystem::current_path();
+
+    const std::vector<std::filesystem::path> candidates = {
+        launcher_dir / L".." / L"state" / L"official_datapack_releases.json",
+        launcher_dir / L"state" / L"official_datapack_releases.json",
+        exe_dir / L".." / L"state" / L"official_datapack_releases.json",
+        launcher_dir / L".." / L"official_datapack_releases.json",
+        launcher_dir / L"official_datapack_releases.json",
+    };
+
+    std::error_code ec;
+    for (const auto& cand : candidates) {
+        if (!std::filesystem::exists(cand, ec) || !std::filesystem::is_regular_file(cand, ec)) {
+            continue;
+        }
+        std::ifstream ifs(cand, std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string raw = ss.str();
+
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            const size_t obj_open = raw.find('{', pos);
+            if (obj_open == std::string::npos) break;
+            const size_t obj_close = raw.find('}', obj_open + 1);
+            if (obj_close == std::string::npos) break;
+
+            const std::string exe_sha = extract_json_string_field_in_range(raw, obj_open, obj_close, "offline_exe_sha256");
+            const std::string db_sha  = extract_json_string_field_in_range(raw, obj_open, obj_close, "offline_dbdata_sha256");
+            if (is_valid_sha256_hex(exe_sha) && is_valid_sha256_hex(db_sha)) {
+                pairs.push_back(TrustedReleasePair{exe_sha, db_sha});
+            }
+            pos = obj_close + 1;
+        }
+        if (!pairs.empty()) {
+            out_source_path = wide_to_utf8(cand.wstring());
+            return pairs;
+        }
+    }
+    return pairs;
+}
+
+bool verify_datapack_prelaunch(
+    const std::filesystem::path& exe_path,
+    const std::string& explicit_exe_sha,
+    const std::string& explicit_dbdata_sha,
+    bool dev_mode,
+    std::string& out_err) {
+    const std::filesystem::path dir = exe_path.parent_path();
+    const std::filesystem::path dbdata_path = dir / L"dbdata.dll";
+    const std::filesystem::path manifest_path = dir / L"datapack.json";
+
+    std::error_code ec;
+    if (!std::filesystem::exists(dbdata_path, ec)) {
+        out_err = "Paired dbdata.dll missing alongside BF1OFFLINE.exe: " + wide_to_utf8(dbdata_path.wstring());
+        return false;
+    }
+
+    if (dev_mode) {
+        std::cout << "[WARN] [DevMode] Skipping trusted datapack manifest & SHA-256 verification.\n";
+        return true;
+    }
+
+    // Fail closed: datapack.json manifest MUST exist alongside BF1OFFLINE.exe.
+    if (!std::filesystem::exists(manifest_path, ec)) {
+        out_err = "Missing offline datapack manifest (datapack.json) alongside BF1OFFLINE.exe (or pass --dev-mode)";
+        return false;
+    }
+
+    std::ifstream ifs(manifest_path, std::ios::binary);
+    if (!ifs) {
+        out_err = "Cannot read datapack.json in host directory";
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+
+    // Enforce schema_version == 2, format == "fc-bf1-offline-datapack", target_game == "bf1"
+    const size_t sv = raw.find("\"schema_version\"");
+    if (sv == std::string::npos) {
+        out_err = "datapack.json missing schema_version";
+        return false;
+    }
+    const size_t colon = raw.find(':', sv);
+    if (colon == std::string::npos) {
+        out_err = "datapack.json malformed schema_version";
+        return false;
+    }
+    size_t pos = colon + 1;
+    while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+    const int schema_ver = std::atoi(raw.c_str() + pos);
+    if (schema_ver != 2) {
+        out_err = "Unsupported datapack schema_version=" + std::to_string(schema_ver) +
+                  " (required schema_version=2)";
+        return false;
+    }
+    if (raw.find("\"fc-bf1-offline-datapack\"") == std::string::npos ||
+        raw.find("\"bf1\"") == std::string::npos) {
+        out_err = "datapack.json format or target_game invalid";
+        return false;
+    }
+
+    auto extract_file_sha = [&](const char* filename) -> std::string {
+        const std::string needle = std::string("\"") + filename + "\"";
+        const size_t p = raw.find(needle);
+        if (p == std::string::npos) return {};
+        const size_t block_end = raw.find('}', p);
+        const size_t sp = raw.find("\"sha256\"", p);
+        if (sp == std::string::npos || (block_end != std::string::npos && sp > block_end)) return {};
+        const size_t sc = raw.find(':', sp);
+        if (sc == std::string::npos) return {};
+        const size_t q1 = raw.find('"', sc + 1);
+        if (q1 == std::string::npos) return {};
+        const size_t q2 = raw.find('"', q1 + 1);
+        if (q2 == std::string::npos) return {};
+        return to_lower_ascii_str(raw.substr(q1 + 1, q2 - q1 - 1));
+    };
+
+    const std::string manifest_exe_sha = extract_file_sha("BF1OFFLINE.exe");
+    const std::string manifest_db_sha = extract_file_sha("dbdata.dll");
+    if (!is_valid_sha256_hex(manifest_exe_sha) || !is_valid_sha256_hex(manifest_db_sha)) {
+        out_err = "datapack.json missing valid SHA-256 digests for BF1OFFLINE.exe or dbdata.dll";
+        return false;
+    }
+
+    // Verify manifest & optional CLI overrides against dynamically loaded trusted catalog (GitHub/local state).
+    std::string catalog_source;
+    const auto trusted_pairs = load_trusted_release_digests(dir, catalog_source);
+    if (trusted_pairs.empty()) {
+        out_err = "No trusted datapack release catalog found (state/official_datapack_releases.json); "
+                  "sync via FrostCompose or pass --dev-mode";
+        return false;
+    }
+
+    const TrustedReleasePair* matched = nullptr;
+    for (const auto& pair : trusted_pairs) {
+        if (manifest_exe_sha == pair.exe_sha && manifest_db_sha == pair.dbdata_sha) {
+            matched = &pair;
+            break;
+        }
+    }
+    if (!matched) {
+        out_err = "datapack.json digests do not match any entry in trusted datapack release catalog (" + catalog_source + ")";
+        return false;
+    }
+    if (!explicit_exe_sha.empty() && to_lower_ascii_str(explicit_exe_sha) != matched->exe_sha) {
+        out_err = "Requested --expect-exe-sha256 does not match trusted datapack release record";
+        return false;
+    }
+    if (!explicit_dbdata_sha.empty() && to_lower_ascii_str(explicit_dbdata_sha) != matched->dbdata_sha) {
+        out_err = "Requested --expect-dbdata-sha256 does not match trusted datapack release record";
+        return false;
+    }
+
+    std::string actual_exe;
+    if (!compute_file_sha256_lower(exe_path.wstring(), actual_exe)) {
+        out_err = "Failed to hash BF1OFFLINE.exe before Stage 0";
+        return false;
+    }
+    if (actual_exe != matched->exe_sha) {
+        out_err = "BF1OFFLINE.exe SHA-256 mismatch (expected=" + matched->exe_sha +
+                  ", actual=" + actual_exe + ")";
+        return false;
+    }
+
+    std::string actual_db;
+    if (!compute_file_sha256_lower(dbdata_path.wstring(), actual_db)) {
+        out_err = "Failed to hash paired dbdata.dll before Stage 0";
+        return false;
+    }
+    if (actual_db != matched->dbdata_sha) {
+        out_err = "Paired dbdata.dll SHA-256 mismatch (expected=" + matched->dbdata_sha +
+                  ", actual=" + actual_db + ")";
+        return false;
+    }
+    return true;
+}
+
+#pragma pack(push, 1)
+struct ReparseMountPointBuffer {
+    ULONG  ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    USHORT SubstituteNameOffset;
+    USHORT SubstituteNameLength;
+    USHORT PrintNameOffset;
+    USHORT PrintNameLength;
+    WCHAR  PathBuffer[1];
+};
+#pragma pack(pop)
+
+bool ensure_readonly_junction(
+    const std::filesystem::path& link_path,
+    const std::filesystem::path& target_dir,
+    std::string& out_err) {
+    std::error_code ec;
+    if (!std::filesystem::exists(target_dir, ec) || !std::filesystem::is_directory(target_dir, ec)) {
+        out_err = "Game assets subdirectory missing: " + wide_to_utf8(target_dir.wstring());
+        return false;
+    }
+
+    std::filesystem::path canon_target = std::filesystem::weakly_canonical(target_dir, ec);
+    if (ec) canon_target = target_dir;
+    std::wstring target_w = canon_target.wstring();
+    while (target_w.size() > 3 && (target_w.back() == L'\\' || target_w.back() == L'/')) {
+        target_w.pop_back();
+    }
+    const std::wstring nt_subst = L"\\??\\" + target_w;
+
+    const DWORD attrs = GetFileAttributesW(link_path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            out_err = "Refusing to overwrite non-junction directory at " + wide_to_utf8(link_path.wstring());
+            return false;
+        }
+        // Check whether existing junction already points to target_w
+        HANDLE hCheck = CreateFileW(link_path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (hCheck != INVALID_HANDLE_VALUE) {
+            std::vector<uint8_t> rbuf(16384u);
+            DWORD ret_bytes = 0;
+            if (DeviceIoControl(hCheck, FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                                rbuf.data(), static_cast<DWORD>(rbuf.size()), &ret_bytes, nullptr)) {
+                const auto* rp = reinterpret_cast<const ReparseMountPointBuffer*>(rbuf.data());
+                if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+                    const std::wstring cur(
+                        reinterpret_cast<const wchar_t*>(
+                            reinterpret_cast<const uint8_t*>(rp->PathBuffer) + rp->SubstituteNameOffset),
+                        rp->SubstituteNameLength / sizeof(wchar_t));
+                    if (iequals_w(cur, nt_subst)) {
+                        CloseHandle(hCheck);
+                        return true;
+                    }
+                }
+            }
+            CloseHandle(hCheck);
+        }
+        // Safe removal of stale reparse point ONLY (RemoveDirectoryW removes junction without touching target!)
+        if (!RemoveDirectoryW(link_path.c_str())) {
+            out_err = "Failed to replace stale junction " + wide_to_utf8(link_path.wstring()) +
+                      " (err=" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+    }
+
+    if (!CreateDirectoryW(link_path.c_str(), nullptr)) {
+        out_err = "CreateDirectoryW failed for junction " + wide_to_utf8(link_path.wstring()) +
+                  " (err=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    HANDLE hDir = CreateFileW(link_path.c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) {
+        RemoveDirectoryW(link_path.c_str());
+        out_err = "Failed to open directory handle for junction " + wide_to_utf8(link_path.wstring()) +
+                  " (err=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    const USHORT subst_bytes = static_cast<USHORT>(nt_subst.size() * sizeof(wchar_t));
+    const USHORT print_bytes = static_cast<USHORT>(target_w.size() * sizeof(wchar_t));
+    const size_t data_bytes = 8u + subst_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t);
+    const size_t total_bytes = 8u + data_bytes;
+
+    std::vector<uint8_t> buf(total_bytes, 0);
+    auto* rp = reinterpret_cast<ReparseMountPointBuffer*>(buf.data());
+    rp->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+    rp->ReparseDataLength = static_cast<USHORT>(data_bytes);
+    rp->Reserved = 0;
+    rp->SubstituteNameOffset = 0;
+    rp->SubstituteNameLength = subst_bytes;
+    rp->PrintNameOffset = static_cast<USHORT>(subst_bytes + sizeof(wchar_t));
+    rp->PrintNameLength = print_bytes;
+    std::memcpy(rp->PathBuffer, nt_subst.data(), subst_bytes);
+    std::memcpy(reinterpret_cast<uint8_t*>(rp->PathBuffer) + rp->PrintNameOffset, target_w.data(), print_bytes);
+
+    DWORD bytes_out = 0;
+    const BOOL ok = DeviceIoControl(hDir, FSCTL_SET_REPARSE_POINT, buf.data(),
+                                    static_cast<DWORD>(total_bytes), nullptr, 0, &bytes_out, nullptr);
+    const DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(hDir);
+    if (!ok) {
+        RemoveDirectoryW(link_path.c_str());
+        out_err = "FSCTL_SET_REPARSE_POINT failed for " + wide_to_utf8(link_path.wstring()) +
+                  " (err=" + std::to_string(err) + ")";
+        return false;
+    }
+    return true;
+}
+
+std::wstring build_child_env_block(const std::vector<std::pair<std::wstring, std::wstring>>& overrides) {
+    std::vector<std::wstring> entries;
+    LPWCH raw = GetEnvironmentStringsW();
+    if (raw) {
+        const wchar_t* p = raw;
+        while (*p) {
+            std::wstring kv(p);
+            p += kv.size() + 1;
+            const size_t eq = kv.find(L'=');
+            if (eq == std::wstring::npos || eq == 0) {
+                entries.push_back(kv);
+                continue;
+            }
+            const std::wstring key = kv.substr(0, eq);
+            bool replaced = false;
+            for (const auto& ov : overrides) {
+                if (iequals_w(key, ov.first)) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) entries.push_back(kv);
+        }
+        FreeEnvironmentStringsW(raw);
+    }
+    for (const auto& ov : overrides) {
+        entries.push_back(ov.first + L"=" + ov.second);
+    }
+    std::wstring block;
+    for (const auto& e : entries) {
+        block += e;
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
+void append_offline_origin_env_defaults(std::vector<std::pair<std::wstring, std::wstring>>& env_ov) {
+    auto add_default = [&](const wchar_t* key, const wchar_t* val) {
+        for (const auto& kv : env_ov) {
+            if (iequals_w(kv.first, key)) return;
+        }
+        wchar_t existing[8]{};
+        if (GetEnvironmentVariableW(key, existing, 8) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+            env_ov.emplace_back(key, val);
         }
     };
-    set_if_missing(L"EAFreeTrialGame", L"false");
-    set_if_missing(L"EAAuthCode", L"NeedsAFreshAuthCode");
-    set_if_missing(L"EALaunchOfflineMode", L"false");
-    set_if_missing(L"EALaunchEnv", L"production");
-    set_if_missing(L"EAEntitlementSource", L"EA");
-    set_if_missing(L"EAUseIGOAPI", L"0");
-    set_if_missing(L"EALicenseToken", L"Origin.OFR.50.0000721");
-    set_if_missing(L"EALaunchCode", L"unavailable");
-    set_if_missing(L"EARtPLaunchCode", L"0123456789ABCDEF");
-    set_if_missing(L"EALsxPort", L"3216");
-    set_if_missing(L"EAEgsProxyIpcPort", L"1705");
-    set_if_missing(L"EASteamProxyIpcPort", L"1704");
-    set_if_missing(L"EASecureLaunchTokenTemp", L"1001006949032");
-    set_if_missing(L"EAExternalSource", L"EA");
-    set_if_missing(L"ContentId", L"1026023");
-    set_if_missing(L"EAConnectionId", L"1026023");
-    set_if_missing(L"OPENSSL_ia32cap", L"~0x200000200000000");
-    set_if_missing(L"EALaunchOwner", L"EA");
-    set_if_missing(L"OriginSessionKey", L"71020304-0506-4708-890a-0b0c0d0e0f10");
+    add_default(L"EAFreeTrialGame", L"false");
+    add_default(L"EAAuthCode", L"NeedsAFreshAuthCode");
+    add_default(L"EALaunchOfflineMode", L"false");
+    add_default(L"EALaunchEnv", L"production");
+    add_default(L"EAEntitlementSource", L"EA");
+    add_default(L"EAUseIGOAPI", L"0");
+    add_default(L"EALicenseToken", L"Origin.OFR.50.0000721");
+    add_default(L"EALaunchCode", L"unavailable");
+    add_default(L"EARtPLaunchCode", L"0123456789ABCDEF");
+    add_default(L"EALsxPort", L"3216");
+    add_default(L"EAEgsProxyIpcPort", L"1705");
+    add_default(L"EASteamProxyIpcPort", L"1704");
+    add_default(L"EASecureLaunchTokenTemp", L"1001006949032");
+    add_default(L"EAExternalSource", L"EA");
+    add_default(L"ContentId", L"1026023");
+    add_default(L"EAConnectionId", L"1026023");
+    add_default(L"OPENSSL_ia32cap", L"~0x200000200000000");
+    add_default(L"EALaunchOwner", L"EA");
+    add_default(L"OriginSessionKey", L"71020304-0506-4708-890a-0b0c0d0e0f10");
 }
 
-void wait_for_ipc_ready(const std::wstring& pipe_name, DWORD max_wait_ms) {
+bool wait_for_ipc_ready(const std::wstring& pipe_name, DWORD max_wait_ms) {
     const ULONGLONG deadline = GetTickCount64() + max_wait_ms;
     std::string resp;
     while (GetTickCount64() < deadline) {
         if (send_ipc(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})", resp, 150)) {
-            return;
+            return true;
         }
         Sleep(50);
     }
+    return false;
 }
 
 std::wstring build_offline_bf1_default_args(const std::wstring& existing_args) {
@@ -517,29 +839,65 @@ std::wstring build_offline_bf1_default_args(const std::wstring& existing_args) {
         }
     };
 
-    // Match BF1OFFLINE pure offline LAN backend & server/client limits (prevents hanging on
-    // "Personalizing your experience" waiting for EA Blaze/Sparta Gateway).
+    // Only minimal offline-backend flags (prevents hanging on EA Blaze/Sparta presence).
+    // Gameplay/room rules and player caps belong strictly to mods, NOT launcher defaults.
     add_if_missing(L"-Online.ClientIsPresenceEnabled", L"-Online.ClientIsPresenceEnabled false");
     add_if_missing(L"-Online.ServerIsPresenceEnabled", L"-Online.ServerIsPresenceEnabled false");
     add_if_missing(L"-Online.Backend", L"-Online.Backend Backend_Lan");
-    add_if_missing(L"-Server.OutgoingHighFrequencyCap", L"-Server.OutgoingHighFrequencyCap 60");
-    add_if_missing(L"-Server.OutgoingHighFrequency ", L"-Server.OutgoingHighFrequency 60");
-    add_if_missing(L"-Game.MaxPlayerCount", L"-Game.MaxPlayerCount 255");
-    add_if_missing(L"-Game.MaxSpectatorCount", L"-Game.MaxSpectatorCount 0");
-    add_if_missing(L"-Network.MaxClientCount", L"-Network.MaxClientCount 255");
-    add_if_missing(L"-SyncedBFSettings.IsRanked", L"-SyncedBFSettings.IsRanked true");
     return out;
 }
 
-int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early, bool force_launch) {
-    std::filesystem::path p(exe_path);
-    if (!std::filesystem::exists(p)) {
-        std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(exe_path) << "\n";
+struct LaunchOptions {
+    std::wstring exe_path;
+    std::wstring game_assets_dir;
+    std::wstring extra_args;
+    std::wstring dll_path;
+    std::wstring instance_id;
+    std::wstring pipe_name;
+    std::wstring player_name;
+    std::wstring persona_id;
+    std::wstring user_id;
+    std::wstring language;
+    std::wstring license_cache_path;
+    std::wstring ea_auth_path;
+    std::wstring mods_dir_override;
+    std::string  expect_exe_sha256;
+    std::string  expect_dbdata_sha256;
+    DWORD        stage0_timeout_ms = 15000;
+    bool         force_launch = false;
+    bool         dev_mode = false;
+};
+
+int cmd_launch(const LaunchOptions& opt) {
+    std::error_code ec;
+    std::filesystem::path exe_p = std::filesystem::weakly_canonical(std::filesystem::path(opt.exe_path), ec);
+    if (ec) exe_p = std::filesystem::path(opt.exe_path);
+    if (!std::filesystem::exists(exe_p, ec)) {
+        std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(opt.exe_path) << "\n";
         return 1;
     }
 
+    std::filesystem::path dll_p = std::filesystem::weakly_canonical(std::filesystem::path(opt.dll_path), ec);
+    if (ec) dll_p = std::filesystem::path(opt.dll_path);
+    if (!std::filesystem::exists(dll_p, ec)) {
+        std::cerr << "[ERROR] Runtime DLL not found: " << wide_to_utf8(opt.dll_path) << "\n";
+        return 1;
+    }
+
+    const std::wstring exe_name = exe_p.filename().wstring();
+    const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
+
+    // Pre-launch integrity check before Stage 0: verify datapack manifest & paired dbdata.dll
+    if (is_bf1_offline) {
+        std::string dp_err;
+        if (!verify_datapack_prelaunch(exe_p, opt.expect_exe_sha256, opt.expect_dbdata_sha256, opt.dev_mode, dp_err)) {
+            std::cerr << "[ERROR] [Stage=PreLaunch] Offline host integrity check failed: " << dp_err << "\n";
+            return 4;
+        }
+    }
+
     // Pre-launch deterministic conflict & dependency verification (SSOT with WPF and fc_runtime)
-    const auto plan = resolve_mods_prelaunch(dll_path, force_launch);
+    const auto plan = resolve_mods_prelaunch(dll_p.wstring(), opt.mods_dir_override, opt.force_launch);
     if (plan.has_fatal_errors()) {
         for (const auto& d : plan.diagnostics) {
             if (d.severity == fc::conflict::Severity::Fatal) {
@@ -548,7 +906,7 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         }
         return 2;
     }
-    if (plan.has_semantic_conflicts() && !force_launch) {
+    if (plan.has_semantic_conflicts() && !opt.force_launch) {
         for (const auto& d : plan.diagnostics) {
             if (d.severity == fc::conflict::Severity::Conflict) {
                 std::cerr << "[ERROR] Mod exclusive conflict (" << d.kind << " on " << d.resource << "): " << d.message << "\n";
@@ -557,33 +915,113 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         std::cerr << "[ERROR] Launch blocked due to unwaived semantic conflicts. Pass --force-launch to override.\n";
         return 3;
     }
-    if (plan.has_semantic_conflicts() && force_launch) {
+    if (plan.has_semantic_conflicts() && opt.force_launch) {
         std::cout << "[WARN] Force-launching despite unwaived semantic mod conflicts (--force-launch).\n";
     }
 
-    SetEnvironmentVariableW(L"FC_FORCE_LAUNCH", force_launch ? L"1" : L"0");
+    // Prepare read-only NTFS junctions (Core / Data / Patch) in isolated datapack dir.
+    std::filesystem::path work_dir = exe_p.parent_path();
+    if (is_bf1_offline && !opt.game_assets_dir.empty()) {
+        std::filesystem::path assets_p = std::filesystem::weakly_canonical(std::filesystem::path(opt.game_assets_dir), ec);
+        if (ec) assets_p = std::filesystem::path(opt.game_assets_dir);
+        if (!std::filesystem::exists(assets_p, ec) || !std::filesystem::is_directory(assets_p, ec)) {
+            std::cerr << "[ERROR] [Stage=PreLaunch] Game assets directory not found: "
+                      << wide_to_utf8(assets_p.wstring()) << "\n";
+            return 4;
+        }
+        if (!iequals_w(exe_p.parent_path().wstring(), assets_p.wstring())) {
+            for (const wchar_t* sub : {L"Core", L"Data", L"Patch"}) {
+                std::string jerr;
+                if (!ensure_readonly_junction(exe_p.parent_path() / sub, assets_p / sub, jerr)) {
+                    std::cerr << "[ERROR] [Stage=PreLaunch] Layout junction setup failed: " << jerr << "\n";
+                    return 4;
+                }
+            }
+        }
+        work_dir = assets_p;
+    }
 
-    const std::wstring exe_name = p.filename().wstring();
-    const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
-    const bool has_relaunch_bootstrap = is_bf1_offline && plan_has_active_capability(plan, "bf1.bootstrap.relaunch");
+    // Instance-unique identity, Stage 0 sync event, and IPC pipe isolation.
+    // When neither --instance-id nor --pipe is given, use \\.\pipe\FrostCompose if free,
+    // or auto-isolate to \\.\pipe\FrostCompose_<inst_id> when another instance already owns it.
+    const std::wstring inst_id = opt.instance_id.empty()
+        ? (L"fc_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()))
+        : opt.instance_id;
+    std::wstring pipe_name;
+    if (!opt.pipe_name.empty()) {
+        pipe_name = opt.pipe_name;
+    } else if (!opt.instance_id.empty()) {
+        pipe_name = std::wstring(kDefaultPipe) + L"_" + inst_id;
+    } else {
+        const BOOL default_busy = WaitNamedPipeW(kDefaultPipe, 1);
+        const DWORD pipe_err = GetLastError();
+        if (default_busy || pipe_err == ERROR_SEM_TIMEOUT || pipe_err == ERROR_ACCESS_DENIED) {
+            pipe_name = std::wstring(kDefaultPipe) + L"_" + inst_id;
+        } else {
+            pipe_name = kDefaultPipe;
+        }
+    }
+    const std::wstring ready_event_name =
+        L"Local\\FC_Stage0Ready_" + inst_id + L"_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64());
+
+    HANDLE ready_ev = CreateEventW(nullptr, TRUE, FALSE, ready_event_name.c_str());
+    if (!ready_ev) {
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][stage=Stage0] CreateEventW failed (err=" << GetLastError() << ")\n";
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(ready_ev);
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][stage=Stage0] Stage0Ready event collision (" << wide_to_utf8(ready_event_name) << ")\n";
+        return 1;
+    }
+
+    std::vector<std::pair<std::wstring, std::wstring>> env_ov = {
+        {L"FC_INSTANCE_ID", inst_id},
+        {L"FC_STAGE0_READY_EVENT", ready_event_name},
+        {L"FC_IPC_PIPE", pipe_name},
+        {L"FC_FORCE_LAUNCH", opt.force_launch ? L"1" : L"0"},
+    };
     if (is_bf1_offline) {
-        // Intel 10th-14th gen CPUs require OPENSSL_ia32cap workaround for BF1's legacy OpenSSL in dbdata.dll
-        // regardless of whether a relaunch bootstrap mod handles Origin/LSX env setup.
-        wchar_t ossl_buf[64]{};
-        if (GetEnvironmentVariableW(L"OPENSSL_ia32cap", ossl_buf, static_cast<DWORD>(std::size(ossl_buf))) == 0) {
-            SetEnvironmentVariableW(L"OPENSSL_ia32cap", L"~0x200000200000000");
+        env_ov.emplace_back(L"FC_OFFLINE_MODE", L"1");
+        append_offline_origin_env_defaults(env_ov);
+    }
+    if (!opt.player_name.empty())        env_ov.emplace_back(L"FC_LSX_PLAYER_NAME", opt.player_name);
+    std::wstring persona = opt.persona_id;
+    if (is_bf1_offline) {
+        // Resolve once before process creation so LSX and every child consumer see the same identity.
+        if (persona.empty()) {
+            if (const auto* inherited = _wgetenv(L"FC_LSX_PERSONA_ID")) persona = inherited;
         }
-        if (!has_relaunch_bootstrap) {
-            ensure_offline_origin_env_defaults();
+        if (persona.empty() || persona.find_first_not_of(L'0') == std::wstring::npos) {
+            ULONG nonce = 0;
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+                CloseHandle(ready_ev);
+                std::cerr << "[ERROR] [stage=Stage0] Cannot generate offline persona_id\n";
+                return 1;
+            }
+            persona = std::to_wstring(1201610000ULL + nonce % 890000ULL);
         }
     }
+    if (!persona.empty()) env_ov.emplace_back(L"FC_LSX_PERSONA_ID", persona);
+    if (!opt.user_id.empty())            env_ov.emplace_back(L"FC_LSX_USER_ID", opt.user_id);
+    if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
+    if (!opt.license_cache_path.empty()) env_ov.emplace_back(L"FC_LICENSE_CACHE_PATH", opt.license_cache_path);
+    if (!opt.ea_auth_path.empty())       env_ov.emplace_back(L"FC_EA_AUTH_PATH", opt.ea_auth_path);
+    if (!opt.mods_dir_override.empty())  env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override);
 
-    std::wstring cmdline = L"\"" + exe_path + L"\"";
-    if (!extra_args.empty()) {
-        cmdline += L" " + extra_args;
+    std::wstring env_block = build_child_env_block(env_ov);
+
+    std::wstring cmdline = L"\"" + exe_p.wstring() + L"\"";
+    if (!opt.extra_args.empty()) {
+        cmdline += L" " + opt.extra_args;
     }
-    if (is_bf1_offline && !has_relaunch_bootstrap) {
-        const std::wstring offline_args = build_offline_bf1_default_args(extra_args);
+    if (is_bf1_offline) {
+        const std::wstring offline_args = build_offline_bf1_default_args(opt.extra_args);
         if (!offline_args.empty()) {
             cmdline += L" " + offline_args;
         }
@@ -594,83 +1032,112 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    const std::wstring work_dir = p.parent_path().wstring();
 
-    if (!CreateProcessW(exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
-                        0, nullptr, work_dir.empty() ? nullptr : work_dir.c_str(), &si, &pi)) {
-        std::cerr << "[ERROR] CreateProcessW failed (GetLastError=" << GetLastError() << ")\n";
+    LARGE_INTEGER qpc_freq{}, qpc_start{}, qpc_ready{};
+    QueryPerformanceFrequency(&qpc_freq);
+    QueryPerformanceCounter(&qpc_start);
+
+    if (!CreateProcessW(exe_p.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                        env_block.data(), work_dir.empty() ? nullptr : work_dir.c_str(), &si, &pi)) {
+        const DWORD err = GetLastError();
+        CloseHandle(ready_ev);
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][stage=Stage0] CreateProcessW(CREATE_SUSPENDED) failed (err=" << err << ")\n";
         return 1;
+    }
+
+    auto fail_and_cleanup = [&](const char* reason, DWORD err_code) -> int {
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][pid=" << pi.dwProcessId
+                  << "][stage=Stage0] " << reason << " (code=" << err_code << "); terminating suspended host\n";
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(ready_ev);
+        return 5;
+    };
+
+    // Inject fc_runtime.dll while host main thread is SUSPENDED (zero race with dbdata.dll / Denuvo)
+    const std::wstring dll_w = dll_p.wstring();
+    const size_t bytes = (dll_w.size() + 1u) * sizeof(wchar_t);
+    LPVOID remote_mem = VirtualAllocEx(pi.hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_mem) {
+        return fail_and_cleanup("VirtualAllocEx failed", GetLastError());
+    }
+    SIZE_T written = 0;
+    if (!WriteProcessMemory(pi.hProcess, remote_mem, dll_w.c_str(), bytes, &written) || written != bytes) {
+        VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
+        return fail_and_cleanup("WriteProcessMemory failed", GetLastError());
+    }
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC load_lib_w = hKernel32 ? GetProcAddress(hKernel32, "LoadLibraryW") : nullptr;
+    if (!load_lib_w) {
+        VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
+        return fail_and_cleanup("Resolve kernel32!LoadLibraryW failed", GetLastError());
+    }
+    HANDLE hInjThread = CreateRemoteThread(
+        pi.hProcess, nullptr, 0,
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
+        remote_mem, 0, nullptr);
+    if (!hInjThread) {
+        VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
+        return fail_and_cleanup("CreateRemoteThread(LoadLibraryW) failed", GetLastError());
+    }
+
+    // Wait strictly for THIS instance's Stage0Ready event (or early host crash) with explicit timeout
+    HANDLE waits[2] = {ready_ev, pi.hProcess};
+    const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, opt.stage0_timeout_ms);
+    QueryPerformanceCounter(&qpc_ready);
+
+    WaitForSingleObject(hInjThread, 1000);
+    CloseHandle(hInjThread);
+    VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
+
+    if (wr == WAIT_TIMEOUT) {
+        return fail_and_cleanup("Stage0Ready timed out before ResumeThread", opt.stage0_timeout_ms);
+    }
+    if (wr == WAIT_OBJECT_0 + 1) {
+        DWORD exit_code = 0;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        return fail_and_cleanup("Host process exited prematurely during Stage 0", exit_code);
+    }
+    if (wr != WAIT_OBJECT_0) {
+        return fail_and_cleanup("WaitForMultipleObjects failed during Stage 0", GetLastError());
+    }
+
+    const double stage0_ms =
+        static_cast<double>(qpc_ready.QuadPart - qpc_start.QuadPart) * 1000.0 /
+        static_cast<double>(qpc_freq.QuadPart);
+
+    // Stage 0 verified ready: release host main thread deterministically
+    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        return fail_and_cleanup("ResumeThread failed", GetLastError());
     }
 
     const DWORD pid = pi.dwProcessId;
     CloseHandle(pi.hThread);
+    CloseHandle(ready_ev);
+
+    // Fail closed if the instance's IPC pipe is unreachable after Stage0Ready.
+    if (!wait_for_ipc_ready(pipe_name, 3000)) {
+        std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
+                  << "][pid=" << pid
+                  << "][stage=Stage0] IPC pipe not reachable after Stage0Ready ("
+                  << wide_to_utf8(pipe_name) << "); terminating host\n";
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hProcess);
+        return 6;
+    }
+
     CloseHandle(pi.hProcess);
-
-    if (early || delay_ms == 0) {
-        std::cout << "[INFO] Launched PID " << pid << " (early attach mode, waiting for kernel32.dll)...\n";
-        for (int i = 0; i < 2500; ++i) {
-            if (find_remote_module(pid, L"kernel32.dll") != nullptr || !is_process_alive(pid)) {
-                break;
-            }
-            Sleep(2);
-        }
-    } else {
-        std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";
-        Sleep(delay_ms);
-    }
-    const int rc = cmd_attach(pid, dll_path);
-    if (rc != 0 || !early) {
-        if (rc == 0) wait_for_ipc_ready(kDefaultPipe, 1500);
-        return rc;
-    }
-
-    if (!has_relaunch_bootstrap) {
-        wait_for_ipc_ready(kDefaultPipe, 1500);
-        return 0;
-    }
-
-    // Self-relaunching bootstrap mods (cap:bf1.bootstrap.relaunch) spawn a child process with
-    // inherited environment variables and exit the transient parent. Follow and attach to the child.
-    for (int i = 0; i < 160; ++i) {
-        const DWORD child_pid = find_child_process_by_parent(pid, exe_name);
-        if (child_pid != 0) {
-            std::cout << "[INFO] Detected relaunched child PID " << child_pid
-                      << " (parent " << pid << "), waiting for kernel32.dll...\n";
-            bool k32_ready = false;
-            for (int k = 0; k < 500; ++k) {
-                if (find_remote_module(child_pid, L"kernel32.dll") != nullptr) {
-                    k32_ready = true;
-                    break;
-                }
-                if (!is_process_alive(child_pid)) {
-                    break;
-                }
-                Sleep(10);
-            }
-            if (!k32_ready) {
-                DWORD child_exit = 0;
-                if (get_process_exit_code_if_exited(child_pid, child_exit)) {
-                    std::cerr << "[ERROR] Relaunched child PID " << child_pid
-                              << " exited before initialization (exit_code=0x"
-                              << std::hex << child_exit << std::dec << ")\n";
-                } else {
-                    std::cerr << "[ERROR] Timed out waiting for kernel32.dll in child PID " << child_pid << "\n";
-                }
-                return 1;
-            }
-            Sleep(30);
-            const int child_rc = cmd_attach(child_pid, dll_path);
-            if (child_rc == 0) {
-                wait_for_ipc_ready(kDefaultPipe, 1500);
-            }
-            return child_rc;
-        }
-        if (!is_process_alive(pid) && i >= 30) {
-            break;
-        }
-        Sleep(50);
-    }
-    wait_for_ipc_ready(kDefaultPipe, 1500);
+    std::cout << "[OK] Launched PID " << pid
+              << " instance=" << wide_to_utf8(inst_id)
+              << " pipe=" << wide_to_utf8(pipe_name)
+              << " stage0_ms=" << stage0_ms
+              << " ipc=ready\n";
     return 0;
 }
 
@@ -753,10 +1220,14 @@ int cmd_fingerprint(const std::wstring& file_path) {
 }
 
 void print_usage() {
-    std::cout << "Frost Compose Launcher (M0)\n"
+    std::cout << "Frost Compose Launcher (v0.2)\n"
               << "Usage:\n"
               << "  fc_launcher attach (--pid <pid> | --process <name.exe>) [--dll <path>]\n"
-              << "  fc_launcher launch --exe <path> [--args <args>] [--dll <path>] [--delay-ms <ms>]\n"
+              << "  fc_launcher launch --exe <path> [--game-assets-dir <path>] [--args <args>] [--dll <path>]\n"
+              << "                     [--instance-id <id>] [--pipe <name>] [--stage0-timeout-ms <ms>]\n"
+              << "                     [--player-name <name>] [--persona-id <u64>] [--user-id <u64>]\n"
+              << "                     [--language <locale>] [--license-cache <path>] [--mods-dir <path>]\n"
+              << "                     [--expect-exe-sha256 <hex>] [--expect-dbdata-sha256 <hex>] [--force-launch] [--dev-mode]\n"
               << "  fc_launcher eject  (--pid <pid> | --process <name.exe>) [--dll-name <fc_runtime.dll>] [--pipe <name>]\n"
               << "  fc_launcher ipc <method> [--params <json>] [--pipe <name>]\n"
               << "  fc_launcher fingerprint <file_path>\n";
@@ -765,25 +1236,48 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    (void)argc;
+    (void)argv;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc < 2) {
+        if (wargv) LocalFree(wargv);
         print_usage();
         return 1;
     }
 
-    const std::string cmd = argv[1];
+    bool global_dev_mode = false;
+    std::vector<std::string> args_vec;
+    args_vec.reserve(static_cast<size_t>(wargc));
+    for (int i = 1; i < wargc; ++i) {
+        std::string tok = wide_to_utf8(wargv[i]);
+        if (tok == "--dev-mode" && args_vec.empty()) {
+            global_dev_mode = true;
+            continue;
+        }
+        args_vec.push_back(std::move(tok));
+    }
+    LocalFree(wargv);
+    if (args_vec.empty()) {
+        print_usage();
+        return 1;
+    }
+
+    const std::string cmd = args_vec[0];
+    auto arg_count = [&]() -> int { return static_cast<int>(args_vec.size()); };
     if (cmd == "attach") {
         DWORD pid = 0;
         std::wstring proc_name;
         std::wstring dll_path = default_runtime_dll_path();
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--pid" && i + 1 < argc) {
-                pid = static_cast<DWORD>(std::stoul(argv[++i]));
-            } else if (a == "--process" && i + 1 < argc) {
-                proc_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll" && i + 1 < argc) {
-                dll_path = utf8_to_wide(argv[++i]);
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--pid" && i + 1 < arg_count()) {
+                pid = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--process" && i + 1 < arg_count()) {
+                proc_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll" && i + 1 < arg_count()) {
+                dll_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
         if (pid == 0 && !proc_name.empty()) {
@@ -802,34 +1296,59 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "launch") {
-        std::wstring exe_path;
-        std::wstring extra_args;
-        std::wstring dll_path = default_runtime_dll_path();
-        DWORD delay_ms = 2000;
-        bool early = false;
-        bool force_launch = false;
+        LaunchOptions opt{};
+        opt.dll_path = default_runtime_dll_path();
+        opt.dev_mode = global_dev_mode;
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--exe" && i + 1 < argc) {
-                exe_path = utf8_to_wide(argv[++i]);
-            } else if (a == "--args" && i + 1 < argc) {
-                extra_args = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll" && i + 1 < argc) {
-                dll_path = utf8_to_wide(argv[++i]);
-            } else if (a == "--delay-ms" && i + 1 < argc) {
-                delay_ms = static_cast<DWORD>(std::stoul(argv[++i]));
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--exe" && i + 1 < arg_count()) {
+                opt.exe_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--game-assets-dir" && i + 1 < arg_count()) {
+                opt.game_assets_dir = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--args" && i + 1 < arg_count()) {
+                opt.extra_args = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll" && i + 1 < arg_count()) {
+                opt.dll_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--delay-ms" && i + 1 < arg_count()) {
+                ++i; // legacy option accepted as no-op (CREATE_SUSPENDED Stage 0 barrier replaces fixed delays)
             } else if (a == "--early") {
-                early = true;
+                // default deterministic CREATE_SUSPENDED mode
+            } else if (a == "--stage0-timeout-ms" && i + 1 < arg_count()) {
+                opt.stage0_timeout_ms = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--instance-id" && i + 1 < arg_count()) {
+                opt.instance_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                opt.pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--player-name" && i + 1 < arg_count()) {
+                opt.player_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--persona-id" && i + 1 < arg_count()) {
+                opt.persona_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--user-id" && i + 1 < arg_count()) {
+                opt.user_id = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--language" && i + 1 < arg_count()) {
+                opt.language = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--license-cache" && i + 1 < arg_count()) {
+                opt.license_cache_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--ea-auth-file" && i + 1 < arg_count()) {
+                opt.ea_auth_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--mods-dir" && i + 1 < arg_count()) {
+                opt.mods_dir_override = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--expect-exe-sha256" && i + 1 < arg_count()) {
+                opt.expect_exe_sha256 = args_vec[static_cast<size_t>(++i)];
+            } else if (a == "--expect-dbdata-sha256" && i + 1 < arg_count()) {
+                opt.expect_dbdata_sha256 = args_vec[static_cast<size_t>(++i)];
             } else if (a == "--force-launch") {
-                force_launch = true;
+                opt.force_launch = true;
+            } else if (a == "--dev-mode") {
+                opt.dev_mode = true;
             }
         }
-        if (exe_path.empty()) {
+        if (opt.exe_path.empty()) {
             std::cerr << "[ERROR] Specify --exe\n";
             return 1;
         }
-        return cmd_launch(exe_path, extra_args, dll_path, delay_ms, early, force_launch);
+        return cmd_launch(opt);
     }
 
     if (cmd == "eject") {
@@ -838,16 +1357,16 @@ int main(int argc, char** argv) {
         std::wstring dll_name = L"fc_runtime.dll";
         std::wstring pipe_name = kDefaultPipe;
 
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--pid" && i + 1 < argc) {
-                pid = static_cast<DWORD>(std::stoul(argv[++i]));
-            } else if (a == "--process" && i + 1 < argc) {
-                proc_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--dll-name" && i + 1 < argc) {
-                dll_name = utf8_to_wide(argv[++i]);
-            } else if (a == "--pipe" && i + 1 < argc) {
-                pipe_name = utf8_to_wide(argv[++i]);
+        for (int i = 1; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--pid" && i + 1 < arg_count()) {
+                pid = static_cast<DWORD>(std::stoul(args_vec[static_cast<size_t>(++i)]));
+            } else if (a == "--process" && i + 1 < arg_count()) {
+                proc_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--dll-name" && i + 1 < arg_count()) {
+                dll_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
         if (pid == 0 && !proc_name.empty()) {
@@ -866,20 +1385,20 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "ipc") {
-        if (argc < 3) {
+        if (arg_count() < 2) {
             std::cerr << "[ERROR] Specify IPC method name (e.g. ping, status, probe_rtti, dump_typeinfo, unload)\n";
             return 1;
         }
-        const std::string method = argv[2];
+        const std::string method = args_vec[1];
         std::string params = "{}";
         std::wstring pipe_name = kDefaultPipe;
 
-        for (int i = 3; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--params" && i + 1 < argc) {
-                params = argv[++i];
-            } else if (a == "--pipe" && i + 1 < argc) {
-                pipe_name = utf8_to_wide(argv[++i]);
+        for (int i = 2; i < arg_count(); ++i) {
+            const std::string& a = args_vec[static_cast<size_t>(i)];
+            if (a == "--params" && i + 1 < arg_count()) {
+                params = args_vec[static_cast<size_t>(++i)];
+            } else if (a == "--pipe" && i + 1 < arg_count()) {
+                pipe_name = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             }
         }
 
@@ -895,11 +1414,11 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "fingerprint") {
-        if (argc < 3) {
+        if (arg_count() < 2) {
             std::cerr << "[ERROR] Specify file path\n";
             return 1;
         }
-        return cmd_fingerprint(utf8_to_wide(argv[2]));
+        return cmd_fingerprint(utf8_to_wide(args_vec[1]));
     }
 
     print_usage();

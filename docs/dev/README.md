@@ -1,6 +1,6 @@
 # Frost Compose 模组开发套件与文档中心（`docs/dev/`）
 
-> **适用版本**：Frost Compose（Battlefield 1 / Windows x64 / Frostbite 3）· C11 ABI v2 + Manifest v2 + `.NET 10` WPF  
+> **适用版本**：Frost Compose v0.2（Battlefield 1 / Windows x64 / Frostbite 3）· C11 ABI v3 + Manifest v3 + `.NET 10` WPF  
 > **配套 API 目录**：[`docs/dev/api/`](./api/)
 
 本目录面向 **Frost Compose 外部模组开发者**，集中存放独立的模组开发技术文档与可分发配套 API（C/C++ 头文件与 `.NET 10` UI 契约项目），无需耦合 Frost Compose 内部源码或修改游戏原始文件即可构建完整模组包（`.fcmod` 或 `mods/<mod-id>/`）。
@@ -12,14 +12,20 @@
 ```text
 docs/dev/
 ├── README.md                                  # 本总览与快速起步清单
-├── manifest-v2.md                             # mod.json v2 清单格式与四合一冲突仲裁契约
-├── native-c-abi.md                            # 原生 C11 ABI（fc_sdk.h v2）开发与 Hook 手册
+├── manifest-v2.md                             # mod.json v3 清单格式、客观载荷审计与冲突仲裁契约
+├── native-c-abi.md                            # 原生 C11 ABI（fc_sdk.h v3）开发与 Hook 手册
 ├── declarative-rules.md                       # 零代码声明式规则（rules/*.json）与资产覆写规范
 ├── ui-plugins.md                              # Tier-1 config_schema 与 Tier-2 WPF UI 插件（含深浅主题与滚轮规范）
 ├── ipc-reference.md                           # Named Pipe (\\.\pipe\FrostCompose) JSON-RPC 2.0 参考
+├── analyze/                                   # BF1 (Frostbite 3) 实证逆向分析与底层机制速查
+│   ├── README.md                              # 基线指纹、文档导航与通用开发避坑纪律
+│   ├── 01-offline-bootstrap-and-lsx.md        # 离线数据包布局、三段启动时序与 Origin LSX v3 协议
+│   ├── 02-engine-reflection-and-settings.md   # TypeInfo/SettingsManager 反射、核心设置与 CString 红线
+│   ├── 03-client-state-machine-and-server-lifecycle.md # Client 状态机、建房/直连序列与服务端生命周期
+│   └── 04-udp-socket-abi-and-ghost-bitstream.md        # MSVC x64 UDP Socket 虚表 ABI 与 Ghost 比特流约束
 └── api/                                       # 配套开发 API（可直接复制到独立模组仓库使用）
     ├── native/
-    │   └── fc_sdk.h                           # 与 runtime/sdk/fc_sdk.h 同步的纯 C11 ABI v2 头文件
+    │   └── fc_sdk.h                           # 与 runtime/sdk/fc_sdk.h 同步的纯 C11 ABI v3 头文件
     └── dotnet/
         └── FrostCompose.ModUI.Contracts/      # Tier-2 自定义配置界面 .NET 10 WPF 契约项目
             ├── FrostCompose.ModUI.Contracts.csproj
@@ -46,8 +52,8 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 
 ```text
 <mod-id>.fcmod  （标准 Zip 归档，解压至 mods/<mod-id>/）
-├── mod.json                    # [必需] 唯一清单与冲突契约（v2）
-├── config.json                 # [可选] 持久化配置（升级安装时保留用户本地文件，不覆盖）
+├── mod.json                    # [必需] 唯一清单与冲突契约（schema_version = 3）
+├── config.json                 # [可选] 持久化配置（升级安装时保留用户本地文件）
 ├── <my_mod>.dll                # [载荷 1: Code]   原生 x64 C-ABI 动态库
 ├── rules/*.json                # [载荷 2: Rules]  零代码世界/资产规则
 ├── assets/...                  # [载荷 3: Assets] 原生资产覆盖载荷（与 mod.json assets[] 绑定）
@@ -61,6 +67,7 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 - **只需简单表单配置**：在 `mod.json` 中填写 `config_file` + `config_schema`（Tier-1）。参考 [ui-plugins.md](./ui-plugins.md)。
 - **需要引擎级 Hook / 世界采样 / 帧回调 / 自定义行为**：编写 C/C++ DLL 接入 [`fc_sdk.h`](./api/native/fc_sdk.h)。参考 [native-c-abi.md](./native-c-abi.md)。
 - **需要预设管理器 / 联动控件 / 独立弹窗 / 实时 IPC 调试**：实现 [`IModConfigProvider`](./api/dotnet/FrostCompose.ModUI.Contracts/IModConfigProvider.cs)（Tier-2）。参考 [ui-plugins.md](./ui-plugins.md) 与 [ipc-reference.md](./ipc-reference.md)。
+- **需要查阅 BF1 底层状态机、反射布局、MSVC x64 虚表 ABI 或离线 LSX/UDP 联机避坑**：参考 [`analyze/README.md`](./analyze/README.md)。
 
 ---
 

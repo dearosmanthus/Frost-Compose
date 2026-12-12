@@ -194,7 +194,7 @@
                                     <TextBlock Text="&#xE72E;" FontFamily="{StaticResource FontIcon}" FontSize="16"
                                                Foreground="{DynamicResource AccentBrush}" Margin="0,0,0,6"/>
                                     <TextBlock Text="独立干净" Style="{StaticResource SectionTitleText}" FontSize="13"/>
-                                    <TextBlock Text="不破坏游戏本体，退出自动还原" Style="{StaticResource CaptionText}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="配置独立隔离，退出后自动清理" Style="{StaticResource CaptionText}" Margin="0,3,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                         </UniformGrid>
@@ -386,7 +386,7 @@
                         </StackPanel.RenderTransform>
 
                         <TextBlock Text="导入离线数据包" Style="{StaticResource PageTitleText}" FontSize="22"/>
-                        <TextBlock Text="离线模式需要基础数据包（.fcdatapack），可现在获取并导入，也可先跳过"
+                        <TextBlock Text="离线模式需要基础数据包（.fcdatapack 或 .zip），可现在获取并导入，也可先跳过"
                                    Style="{StaticResource SecondaryText}"
                                    Margin="0,6,0,22"/>
 
@@ -398,10 +398,10 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="获取 .fcdatapack 数据包" Style="{StaticResource SectionTitleText}"/>
+                                    <TextBlock Text="1. 获取离线数据包" Style="{StaticResource SectionTitleText}"/>
                                     <TextBlock Style="{StaticResource SecondaryText}" Margin="0,5,0,0" TextWrapping="Wrap">
-                                        <Run Text="百度网盘提取码："/>
-                                        <Run Text="k9n7" FontFamily="{StaticResource FontMono}" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
+                                        <Run Text="提取码："/>
+                                        <Run Text="暂无" FontFamily="{StaticResource FontMono}" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
                                     </TextBlock>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -424,7 +424,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="导入本地数据包" Style="{StaticResource SectionTitleText}"/>
+                                    <TextBlock Text="2. 导入本地数据包" Style="{StaticResource SectionTitleText}"/>
                                     <TextBlock Text="{Binding DatapackStatusText}"
                                                Style="{StaticResource SecondaryText}"
                                                Margin="0,5,0,0"/>

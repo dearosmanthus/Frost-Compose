@@ -58,6 +58,40 @@ inline void skip_ws(std::string_view s, size_t& i) {
     }
 }
 
+inline bool parse_hex4(std::string_view s, size_t pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (size_t k = 0; k < 4; ++k) {
+        const unsigned char ch = static_cast<unsigned char>(s[pos + k]);
+        uint32_t d = 0;
+        if (ch >= '0' && ch <= '9') d = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') d = 10u + (ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') d = 10u + (ch - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+inline void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
 inline bool parse_string(std::string_view s, size_t& i, std::string& out) {
     out.clear();
     if (i >= s.size() || s[i] != '\"') return false;
@@ -77,6 +111,21 @@ inline bool parse_string(std::string_view s, size_t& i, std::string& out) {
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_hex4(s, i, cp)) return false;
+                    i += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                        i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                        uint32_t low = 0;
+                        if (parse_hex4(s, i + 2, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                            i += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                        }
+                    }
+                    append_utf8_cp(out, cp);
+                    break;
+                }
                 default:   out.push_back(esc); break;
             }
         } else {

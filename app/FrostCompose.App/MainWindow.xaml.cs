@@ -15,6 +15,10 @@ public partial class MainWindow : Window
         InitializeComponent();
         _vm = new MainViewModel();
         DataContext = _vm;
+        if (_vm.IsDevMode)
+        {
+            Title = "Frost Compose [Dev Mode]";
+        }
 
         _vm.RequestBrowseGameDirectory += () => HomePageView.PromptBrowseGameDirectory();
         _vm.RequestImportDatapack += () => HomePageView.PromptImportDatapack();

@@ -26,10 +26,16 @@ public sealed class ModPackageItem
     public bool IsAutoYielded { get; set; }
     public string YieldedToModId { get; set; } = "";
     public ModLifecycleState LifecycleState { get; set; } = ModLifecycleState.Disabled;
+    public ModNetworkTier NetworkTier { get; set; } = ModNetworkTier.GameplayShared;
+    public string PackageSha256 { get; set; } = "";
+    public bool HasGameplayConfig { get; set; }
+    public string GameplayConfigSha256 { get; set; } = "";
     public int LoadOrder { get; set; } = -1;
     public bool HasSemanticConflict { get; set; }
     public string DiagnosticSummary { get; set; } = "";
     public ModManifestDto? Manifest { get; set; }
+
+    public string NetworkTierBadge => ModAuditService.NetworkTierDisplayLabel(NetworkTier);
 
     public bool HasConfigUi =>
         Manifest is not null &&
@@ -44,6 +50,8 @@ public sealed class ModPackageItem
 
     public string StatusBadge => LifecycleState switch
     {
+        ModLifecycleState.OutdatedMod => "⚠ 版本过旧 (需升级清单)",
+        ModLifecycleState.AuditBlocked => "⛔ 清单审计未通过",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让 ({YieldedToModId})",
         ModLifecycleState.ConflictBlocked => "⛔ 依赖/冲突阻断",
         ModLifecycleState.Failed => "✖ 加载失败",
@@ -59,6 +67,8 @@ public sealed class ModPackageItem
 
     public string CleanStatusLabel => LifecycleState switch
     {
+        ModLifecycleState.OutdatedMod => "版本过旧 · 需升级清单格式",
+        ModLifecycleState.AuditBlocked => "清单审计未通过",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让给 {YieldedToModId}",
         ModLifecycleState.ConflictBlocked => "依赖或冲突阻断",
         ModLifecycleState.Failed => "加载失败",
@@ -72,7 +82,8 @@ public sealed class ModPackageItem
 
     public string StatusTone => LifecycleState switch
     {
-        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed => "error",
+        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed or ModLifecycleState.AuditBlocked => "error",
+        ModLifecycleState.OutdatedMod => "warning",
         ModLifecycleState.Yielded => "muted",
         _ when HasSemanticConflict => "warning",
         _ when IsLoaded => "success",
@@ -80,8 +91,8 @@ public sealed class ModPackageItem
     };
 
     public string MetaLine => string.IsNullOrWhiteSpace(Author)
-        ? $"v{Version}"
-        : $"v{Version}  ·  {Author}";
+        ? $"v{Version}  ·  {NetworkTierBadge}"
+        : $"v{Version}  ·  {Author}  ·  {NetworkTierBadge}";
 }
 
 internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
@@ -293,11 +304,26 @@ public sealed class ModRegistryService
             if (!resolvedById.TryGetValue(item.Id, out var st)) continue;
 
             item.LifecycleState = st.State;
+            item.NetworkTier = st.NetworkTier;
             item.LoadOrder = st.LoadOrder;
             item.IsAutoYielded = (st.State == ModLifecycleState.Yielded);
             item.YieldedToModId = st.YieldedTo;
             item.HasSemanticConflict = conflictModIds.Contains(item.Id);
             item.DiagnosticSummary = st.Reason;
+
+            if (item.Manifest is not null && !string.IsNullOrWhiteSpace(item.ModDirectory))
+            {
+                var fp = ModAuditService.ComputeModFingerprint(item.ModDirectory, item.Manifest);
+                if (fp.Ok)
+                {
+                    item.PackageSha256 = fp.PackageSha256Hex;
+                    item.HasGameplayConfig = fp.HasGameplayConfig;
+                    item.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                    st.PackageSha256 = fp.PackageSha256Hex;
+                    st.HasGameplayConfig = fp.HasGameplayConfig;
+                    st.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                }
+            }
         }
 
         return (result, resolution);

@@ -2,8 +2,8 @@
 
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
-#include "core/memory.hpp"
 #include "core/pattern_scanner.hpp"
+#include "core/startup_headroom.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -25,7 +24,7 @@ namespace {
 #ifdef FC_RUNTIME_VERSION_RAW
 constexpr const char* kRuntimeVersion = FC_STR(FC_RUNTIME_VERSION_RAW);
 #else
-constexpr const char* kRuntimeVersion = "0.1.0";
+constexpr const char* kRuntimeVersion = "0.2.0";
 #endif
 
 std::string fmt_vec3(const float v[3]) {
@@ -88,7 +87,7 @@ void host_log_info(const char* mod_name, const char* message) {
 }
 
 bool is_supported_abi_version(uint32_t ver) noexcept {
-    return ver == 0 || ver == FC_SDK_ABI_VERSION_1 || ver == FC_SDK_ABI_VERSION;
+    return ver == FC_SDK_ABI_VERSION;
 }
 
 FcResult host_get_camera_pose(FcCameraPose* out_pose) {
@@ -224,131 +223,120 @@ FcResult host_set_mod_runtime_state(const char* mod_id, uint32_t state, const ch
         mod_id, state, reason ? reason : "");
 }
 
-using Ws2ConnectFn = int (WINAPI*)(uintptr_t s, const void* name, int namelen);
-using LoadLibraryExWFn = HMODULE (WINAPI*)(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
-using LsxInitFn = int (__cdecl*)();
-
-struct SockAddrInCompat {
-    uint16_t sin_family;
-    uint16_t sin_port;
-    uint32_t sin_addr;
-    uint8_t  sin_zero[8];
-};
-
-constexpr uint16_t bswap16_const(uint16_t v) noexcept {
-    return static_cast<uint16_t>((v >> 8) | (v << 8));
+/* ---- C11 ABI v3 Generic Platform Primitives (IPC routing, ModAudit, RTTI/Settings, Engine Task) ---- */
+FcResult host_register_ipc_handler(
+    const char*      mod_id,
+    const char*      method_name,
+    FcModIpcCallback cb,
+    void*            user_data) {
+    if (!mod_id || !*mod_id || !method_name || !*method_name || !cb) {
+        return FC_ERR_INVALID_ARG;
+    }
+    const std::string method_copy(method_name);
+    const bool ok = RuntimeHost::instance().ipc_server().register_mod_method(
+        mod_id,
+        method_copy,
+        [cb, user_data, method_copy](const std::string& params_json,
+                                     std::string& out_result_json,
+                                     std::string& out_error_msg) -> bool {
+            std::vector<char> buf(65536u, '\0');
+            size_t out_len = 0;
+            FcResult rc = cb(method_copy.c_str(), params_json.c_str(),
+                             buf.data(), buf.size(), &out_len, user_data);
+            if (rc == FC_ERR_BUFFER_TOO_SMALL && out_len > 0 && out_len < fc::ipc::kMaxMessageBytes) {
+                buf.assign(out_len + 1u, '\0');
+                out_len = 0;
+                rc = cb(method_copy.c_str(), params_json.c_str(),
+                        buf.data(), buf.size(), &out_len, user_data);
+            }
+            if (rc != FC_OK) {
+                if (out_len > 0 && out_len <= buf.size()) {
+                    out_error_msg.assign(buf.data(), out_len);
+                } else {
+                    out_error_msg = "mod IPC handler returned error " + std::to_string(static_cast<int>(rc));
+                }
+                return false;
+            }
+            if (out_len > 0 && out_len <= buf.size()) {
+                out_result_json.assign(buf.data(), out_len);
+            } else {
+                out_result_json = "{}";
+            }
+            return true;
+        });
+    return ok ? FC_OK : FC_ERR_INVALID_ARG;
 }
 
-void* volatile    g_orig_ws2_connect{nullptr};
-std::atomic<bool> g_lsx_redirect_ready{false};
-
-void* volatile    g_orig_load_library_ex_w{nullptr};
-std::atomic<bool> g_lsx_path_redirect_ready{false};
-wchar_t           g_lsx_canonical_path[MAX_PATH * 4]{};
-
-bool is_lsx_dll_path_w(LPCWSTR path) noexcept {
-    if (!path || !path[0]) return false;
-    const size_t len = std::wcslen(path);
-    constexpr wchar_t kTarget[] = L"2042LSX.dll";
-    constexpr size_t kTargetLen = 11u;
-    if (len < kTargetLen) return false;
-    if (len > kTargetLen) {
-        const wchar_t prev = path[len - kTargetLen - 1u];
-        if (prev != L'\\' && prev != L'/') return false;
+FcResult host_unregister_ipc_handler(const char* mod_id, const char* method_name) {
+    if (!mod_id || !*mod_id || !method_name || !*method_name) {
+        return FC_ERR_INVALID_ARG;
     }
-    return _wcsicmp(path + (len - kTargetLen), kTarget) == 0;
+    return RuntimeHost::instance().ipc_server().unregister_mod_method(mod_id, method_name)
+        ? FC_OK : FC_ERR_NOT_FOUND;
 }
 
-HMODULE WINAPI lsx_load_library_ex_w_detour(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    void* raw_orig = InterlockedCompareExchangePointer(&g_orig_load_library_ex_w, nullptr, nullptr);
-    auto orig = reinterpret_cast<LoadLibraryExWFn>(reinterpret_cast<uintptr_t>(raw_orig));
-    if (!orig) {
-        SetLastError(ERROR_MOD_NOT_FOUND);
-        return nullptr;
-    }
-
-    if (g_lsx_path_redirect_ready.load(std::memory_order_acquire) &&
-        hFile == nullptr &&
-        is_lsx_dll_path_w(lpLibFileName) &&
-        _wcsicmp(lpLibFileName, g_lsx_canonical_path) != 0 &&
-        GetFileAttributesW(lpLibFileName) == INVALID_FILE_ATTRIBUTES) {
-        HMODULE redirected = orig(g_lsx_canonical_path, hFile, dwFlags);
-        static std::atomic<bool> logged_once{false};
-        if (!logged_once.exchange(true, std::memory_order_acq_rel)) {
-            fc::log::info("runtime", "redirected isolated 2042LSX.dll lookup to game directory", {
-                {"requested", fc::pe::wide_to_utf8(lpLibFileName)},
-                {"resolved", fc::pe::wide_to_utf8(g_lsx_canonical_path)},
-                {"ok", redirected ? "true" : "false"}
-            });
-        }
-        return redirected;
-    }
-    return orig(lpLibFileName, hFile, dwFlags);
+FcResult host_get_loaded_mods_manifest(
+    FcModAuditRecord* out_records,
+    size_t            capacity,
+    size_t*           out_count) {
+    return RuntimeHost::instance().get_loaded_mods_manifest_abi(out_records, capacity, out_count);
 }
 
-int WINAPI lsx_connect_detour(uintptr_t s, const void* name, int namelen) {
-    void* raw_orig = InterlockedCompareExchangePointer(&g_orig_ws2_connect, nullptr, nullptr);
-    auto orig = reinterpret_cast<Ws2ConnectFn>(reinterpret_cast<uintptr_t>(raw_orig));
-    if (!orig) return -1;
-
-    if (g_lsx_redirect_ready.load(std::memory_order_acquire) &&
-        name != nullptr &&
-        namelen >= static_cast<int>(sizeof(SockAddrInCompat))) {
-        const auto* in = static_cast<const SockAddrInCompat*>(name);
-        // AF_INET == 2, 127.0.0.1 == 0x0100007F (LE), Origin LSX ports 3215 / 3216 -> 30721
-        if (in->sin_family == 2u &&
-            in->sin_addr == 0x0100007Fu &&
-            (in->sin_port == bswap16_const(3215u) || in->sin_port == bswap16_const(3216u))) {
-            SockAddrInCompat redirected = *in;
-            redirected.sin_port = bswap16_const(30721u);
-            return orig(s, &redirected, static_cast<int>(sizeof(SockAddrInCompat)));
-        }
-    }
-    return orig(s, name, namelen);
+FcResult host_find_type_info(const char* type_name, FcTypeInfoView* out_view) {
+    return RuntimeHost::instance().find_type_info_abi(type_name, out_view);
 }
 
-bool has_external_lsx_bootstrap_env() {
-    wchar_t buf[64]{};
-    return GetEnvironmentVariableW(L"BF1_PORT_BOOTSTRAPPED", buf, static_cast<DWORD>(std::size(buf))) > 0;
+FcResult host_find_type_field(const char* type_name, const char* field_name, FcFieldInfoView* out_field) {
+    return RuntimeHost::instance().find_type_field_abi(type_name, field_name, out_field);
 }
 
-bool is_bf1_bootstrapped_env() {
-    if (has_external_lsx_bootstrap_env()) {
-        return true;
-    }
-    wchar_t buf[64]{};
-    if (GetEnvironmentVariableW(L"OriginSessionKey", buf, static_cast<DWORD>(std::size(buf))) > 0) {
-        return true;
-    }
-    return false;
+FcResult host_get_settings_object(const char* settings_type_name, void** out_instance) {
+    return RuntimeHost::instance().get_settings_object_abi(settings_type_name, out_instance);
 }
 
-void set_offline_origin_env_if_missing() {
-    auto set_if_missing = [](const wchar_t* key, const wchar_t* val) {
-        wchar_t buf[64]{};
-        if (GetEnvironmentVariableW(key, buf, static_cast<DWORD>(std::size(buf))) == 0) {
-            SetEnvironmentVariableW(key, val);
-        }
-    };
-    set_if_missing(L"EAFreeTrialGame", L"false");
-    set_if_missing(L"EAAuthCode", L"NeedsAFreshAuthCode");
-    set_if_missing(L"EALaunchOfflineMode", L"false");
-    set_if_missing(L"EALaunchEnv", L"production");
-    set_if_missing(L"EAEntitlementSource", L"EA");
-    set_if_missing(L"EAUseIGOAPI", L"0");
-    set_if_missing(L"EALicenseToken", L"Origin.OFR.50.0000721");
-    set_if_missing(L"EALaunchCode", L"unavailable");
-    set_if_missing(L"EARtPLaunchCode", L"0123456789ABCDEF");
-    set_if_missing(L"EALsxPort", L"3216");
-    set_if_missing(L"EAEgsProxyIpcPort", L"1705");
-    set_if_missing(L"EASteamProxyIpcPort", L"1704");
-    set_if_missing(L"EASecureLaunchTokenTemp", L"1001006949032");
-    set_if_missing(L"EAExternalSource", L"EA");
-    set_if_missing(L"ContentId", L"1026023");
-    set_if_missing(L"EAConnectionId", L"1026023");
-    set_if_missing(L"OPENSSL_ia32cap", L"~0x200000200000000");
-    set_if_missing(L"EALaunchOwner", L"EA");
-    set_if_missing(L"OriginSessionKey", L"71020304-0506-4708-890a-0b0c0d0e0f10");
+FcResult host_enqueue_engine_task(
+    FcEngineTaskCallback fn,
+    void*                user_data,
+    uint32_t             wait_for_completion,
+    uint32_t             timeout_ms) {
+    return RuntimeHost::instance().enqueue_engine_task_abi(fn, user_data, wait_for_completion, timeout_ms);
+}
+
+int64_t query_qpc_now() {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+std::wstring get_env_wstr(const wchar_t* name) {
+    wchar_t buf[1024]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return {};
+    return std::wstring(buf, n);
+}
+
+void signal_named_event_if_set(const wchar_t* env_name) {
+    const std::wstring ev_name = get_env_wstr(env_name);
+    if (ev_name.empty()) return;
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, ev_name.c_str());
+    if (ev) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    } else {
+        fc::log::warn("runtime", "failed to open stage sync event", {
+            {"event", fc::pe::wide_to_utf8(ev_name)},
+            {"err", std::to_string(GetLastError())}
+        });
+    }
+}
+
+std::string query_loaded_module_path_utf8(const wchar_t* mod_name) {
+    HMODULE m = GetModuleHandleW(mod_name);
+    if (!m) return {};
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD n = GetModuleFileNameW(m, buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return {};
+    return fc::pe::wide_to_utf8(std::wstring(buf, n));
 }
 
 } // namespace
@@ -417,89 +405,129 @@ void RuntimeHost::initialize_worker() {
     const std::filesystem::path rt_path(runtime_dir_);
     const bool is_portable_bin = (_wcsicmp(rt_path.filename().c_str(), L"bin") == 0);
     const std::filesystem::path data_base = is_portable_bin ? rt_path.parent_path() : rt_path;
-    const std::wstring log_path = (data_base / L"logs" / L"fc_runtime.log").wstring();
+
+    const std::wstring inst_env = get_env_wstr(L"FC_INSTANCE_ID");
+    instance_id_ = inst_env.empty()
+        ? ("pid-" + std::to_string(GetCurrentProcessId()))
+        : fc::pe::wide_to_utf8(inst_env);
+
+    const std::wstring log_file_name = inst_env.empty()
+        ? L"fc_runtime.log"
+        : (L"fc_runtime_" + inst_env + L".log");
+    const std::wstring log_path = (data_base / L"logs" / log_file_name).wstring();
     fc::log::Logger::instance().init(log_path, true, fc::log::Level::Debug);
 
-    fc::log::info("runtime", "fc_runtime attached", {
+    fc::log::info("runtime", "fc_runtime attached (Stage 0 Pre-Entry)", {
         {"version", kRuntimeVersion},
+        {"instance_id", instance_id_},
         {"pid", std::to_string(GetCurrentProcessId())},
         {"dir", fc::pe::wide_to_utf8(runtime_dir_)}
     });
 
+    // Stage 0 fast PE inspection (skip 208MB disk SHA-256 while host main thread is suspended;
+    // fc_launcher verifies datapack SHA-256 pre-launch, and Stage 1 backfills full hash).
     fc::pe::ModuleFingerprint fp{};
-    const bool has_pe_meta = fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, false);
-    if (has_pe_meta) {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        host_fingerprint_ = fp;
-        resource_registry_.set_host_image_bounds(host_fingerprint_.image_base, host_fingerprint_.size_of_image);
-    }
-
-    init_host_api();
-
-    const bool is_bf1_offline = (to_lower_ascii(fp.module_name) == "bf1offline.exe");
-    const bool has_relaunch_bootstrap = is_bf1_offline && has_active_capability("bf1.bootstrap.relaunch");
-
-    // If BF1OFFLINE.exe was launched fresh with a self-relaunching bootstrap mod enabled and has not
-    // yet spawned its bootstrapped child process, let the early mod spawn the child immediately WITHOUT
-    // opening IPC or hashing 208MB on disk in this transient parent process.
-    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
-        fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
-        load_manifest_mods_for_stage("early");
-        return;
-    }
-
-    // Initialize built-in offline Origin/LSX bootstrap IMMEDIATELY (before hashing 208MB on disk and
-    // before waiting for host unpack) so EA dbdata.dll never stalls waiting on 127.0.0.1:3215/3216.
-    // All "early" mods (including relaunch-capable mods in the child process) still load strictly AFTER
-    // host unpack completes so their decrypted-image hooks (e.g. Sparta/Blaze) never scan packed bytes.
-    if (is_bf1_offline && (has_relaunch_bootstrap || !has_external_lsx_bootstrap_env())) {
-        ensure_offline_lsx_bootstrap(/*ignore_external_env=*/has_relaunch_bootstrap);
-    }
-
-    if (has_pe_meta) {
-        if (!fp.file_path_utf8.empty()) {
-            fc::pe::compute_file_sha256(fc::pe::utf8_to_wide(fp.file_path_utf8), fp.sha256_hex, &fp.file_size);
-        }
+    if (fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, false)) {
         char stamp_hex[16]{};
         std::snprintf(stamp_hex, sizeof(stamp_hex), "0x%08X", fp.time_date_stamp);
         char base_hex[32]{};
         std::snprintf(base_hex, sizeof(base_hex), "0x%llX", static_cast<unsigned long long>(fp.image_base));
-        fc::log::info("runtime", "host module fingerprinted", {
+        fc::log::info("runtime", "host module header inspected", {
             {"module", fp.module_name},
             {"size", std::to_string(fp.file_size)},
-            {"sha256", fp.sha256_hex},
             {"timestamp", stamp_hex},
             {"base", base_hex},
             {"sections", std::to_string(fp.sections.size())}
         });
         std::lock_guard<std::mutex> lk(state_mu_);
-        host_fingerprint_ = fp;
+        host_fingerprint_ = std::move(fp);
+        resource_registry_.set_host_image_bounds(host_fingerprint_.image_base, host_fingerprint_.size_of_image);
     }
 
-    fc::pe::ModuleFingerprint fp_copy = fp;
+    init_host_api();
 
-    // Start IPC immediately on the real game process so desktop console / CLI can query live status.
+    fc::pe::ModuleFingerprint fp_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        fp_copy = host_fingerprint_;
+    }
+
+    // Optional deterministic fault-injection delay for Stage 0 timeout/recovery tests.
+    const std::wstring delay_env = get_env_wstr(L"FC_STAGE0_TEST_DELAY_MS");
+    if (!delay_env.empty()) {
+        const long delay_ms = std::wcstol(delay_env.c_str(), nullptr, 10);
+        if (delay_ms > 0 && delay_ms <= 60000) {
+            fc::log::warn("runtime", "Stage 0 test delay active", {{"delay_ms", std::to_string(delay_ms)}});
+            Sleep(static_cast<DWORD>(delay_ms));
+            if (shutting_down_.load(std::memory_order_acquire)) return;
+        }
+    }
+
+    // Stage 0: Start instance-isolated IPC pipe (FC_IPC_PIPE or default pipe) — fail closed on error.
+    const std::wstring pipe_env = get_env_wstr(L"FC_IPC_PIPE");
+    ipc_pipe_name_ = pipe_env.empty() ? std::wstring(fc::ipc::kDefaultPipeName) : pipe_env;
     register_ipc_methods();
-    ipc_server_.start(fc::ipc::kDefaultPipeName);
+    if (!ipc_server_.start(ipc_pipe_name_)) {
+        fc::log::error("runtime", "Stage 0 IPC pipe start FAILED (failing closed; Stage0Ready NOT signaled)", {
+            {"instance_id", instance_id_},
+            {"pipe", fc::pe::wide_to_utf8(ipc_pipe_name_)}
+        });
+        return;
+    }
 
-    // M1/M2/M3: Wait silently until host executable code is unpacked in memory (when injected via --early).
+    // Stage 0: White-box offline platform bootstrap (NativeLsxServer + OriginRegistryVirtualizer).
+    const bool is_bf1_offline = (to_lower_ascii(fp_copy.module_name) == "bf1offline.exe");
+    const bool force_offline_env = (get_env_wstr(L"FC_OFFLINE_MODE") == L"1");
+    if (is_bf1_offline || force_offline_env) {
+        std::string lsx_inst;
+        const auto lsx_cfg = fc::bf1::lsx::OfflineBootstrap::load_config_from_env(lsx_inst);
+        std::string stage0_err;
+        if (!offline_bootstrap_.start_stage0(inline_hooks_, lsx_cfg, instance_id_, stage0_err)) {
+            fc::log::error("runtime", "Stage 0 offline bootstrap FAILED (failing closed; Stage0Ready NOT signaled)", {
+                {"instance_id", instance_id_},
+                {"error", stage0_err}
+            });
+            ipc_server_.stop();
+            return;
+        }
+    }
+
+    fc::core::StartupHeadroom mod_headroom;
+    if (is_bf1_offline && get_env_wstr(L"FC_STARTUP_HEADROOM") != L"0") {
+        const bool reserved = mod_headroom.reserve(fp_copy.image_base);
+        fc::log::info("runtime", "runtime mod address headroom", {{"reserved", reserved ? "true" : "false"}});
+    }
+    stage0_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+    fc::log::info("runtime", "Stage 0 ready; signaling launcher barrier", {
+        {"instance_id", instance_id_},
+        {"pipe", fc::pe::wide_to_utf8(ipc_pipe_name_)},
+        {"lsx_port", std::to_string(offline_bootstrap_.lsx_port())}
+    });
+    signal_named_event_if_set(L"FC_STAGE0_READY_EVENT");
+
+    // Stage 1: Wait until host executable code is unpacked in memory (with explicit 30s timeout).
+    // Fail closed for BF1 offline hosts: never proceed to Stage 2 mod initialization if unpack failed.
+    bool unpacked = false;
     fc::scan::CompiledPattern unpack_probe{};
     if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
-        bool unpacked = false;
         for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
             if (!fc::scan::scan_module_exec(fp_copy, unpack_probe).empty()) {
                 unpacked = true;
-                if (attempt > 0) {
-                    fc::log::info("runtime", "host executable unpacked in memory", {
-                        {"waited_ms", std::to_string(attempt * 100)}
-                    });
-                }
+                stage1_unpacked_qpc_.store(query_qpc_now(), std::memory_order_release);
+                fc::log::info("runtime", "Stage 1 host executable unpacked in memory", {
+                    {"instance_id", instance_id_},
+                    {"waited_ms", std::to_string(attempt * 100)},
+                    {"dbdata_path", query_loaded_module_path_utf8(L"dbdata.dll")}
+                });
                 break;
             }
             Sleep(100);
         }
         if (!unpacked && !shutting_down_.load(std::memory_order_acquire)) {
-            fc::log::warn("runtime", "host executable unpack probe timed out after 30s; continuing initialization");
+            fc::log::error("runtime", "Stage 1 unpack probe timed out; blocking Stage 2 mod initialization (fail-closed)", {
+                {"instance_id", instance_id_},
+                {"is_bf1_offline", is_bf1_offline ? "true" : "false"}
+            });
         }
     }
 
@@ -507,16 +535,29 @@ void RuntimeHost::initialize_worker() {
         return;
     }
 
-    // Load enabled "early" mods RIGHT AFTER host unpack, BEFORE Frostbite boot completes.
+    if ((is_bf1_offline || force_offline_env) && !unpacked) {
+        return;
+    }
+
+    // Backfill full SHA-256 host fingerprint now that host main thread is running.
+    {
+        fc::pe::ModuleFingerprint full_fp{};
+        if (fc::pe::inspect_module(GetModuleHandleW(nullptr), full_fp, true)) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            host_fingerprint_ = std::move(full_fp);
+            fp_copy = host_fingerprint_;
+        }
+    }
+
+    // Stage 2 (early): Load enabled "early" mods right after Stage 1 unpack.
     load_manifest_mods_for_stage("early");
 
     if (world_service_.init(fp_copy)) {
         bool rtti_ready = ensure_rtti_catalog();
+        settings_service_.init(fp_copy);
         world_composer_.init(fp_copy, &world_service_);
         asset_composer_.init(fp_copy, &world_service_);
 
-        // When injected early at process launch, _initterm TypeInfo registration and GameRenderer
-        // may take several seconds to materialize.
         bool camera_ready = false;
         for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
             if (!rtti_ready && (attempt % 4) == 3) {
@@ -535,6 +576,7 @@ void RuntimeHost::initialize_worker() {
         }
 
         if (camera_ready && !shutting_down_.load(std::memory_order_acquire)) {
+            engine_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
             composer_frame_cb_id_ = camera_controller_.register_frame_callback(
                 [](float /*dt*/, void* ud) {
                     auto* self = static_cast<RuntimeHost*>(ud);
@@ -551,7 +593,15 @@ void RuntimeHost::initialize_worker() {
                 },
                 this);
             load_manifest_rules_if_present();
+            if (mod_headroom.base()) {
+                const bool released = mod_headroom.release();
+                fc::log::info("runtime", "runtime mod address headroom", {{"released", released ? "true" : "false"}});
+            }
             load_manifest_mods_for_stage("runtime");
+            mods_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+            fc::log::info("runtime", "Stage 2 engine and mods ready", {
+                {"instance_id", instance_id_}
+            });
         }
     }
 }
@@ -604,6 +654,153 @@ void RuntimeHost::init_host_api() {
     host_api_.is_mod_enabled = &host_is_mod_enabled;
     host_api_.is_resource_claimed = &host_is_resource_claimed;
     host_api_.set_mod_runtime_state = &host_set_mod_runtime_state;
+
+    // ABI v3 generic platform primitives
+    host_api_.register_ipc_handler = &host_register_ipc_handler;
+    host_api_.unregister_ipc_handler = &host_unregister_ipc_handler;
+    host_api_.get_loaded_mods_manifest = &host_get_loaded_mods_manifest;
+    host_api_.find_type_info = &host_find_type_info;
+    host_api_.find_type_field = &host_find_type_field;
+    host_api_.get_settings_object = &host_get_settings_object;
+    host_api_.enqueue_engine_task = &host_enqueue_engine_task;
+}
+
+FcResult RuntimeHost::get_loaded_mods_manifest_abi(
+    FcModAuditRecord* out_records,
+    size_t            capacity,
+    size_t*           out_count) {
+    if (!out_count) return FC_ERR_INVALID_ARG;
+    const auto snap = build_merged_diagnostics_snapshot();
+
+    std::vector<FcModAuditRecord> records;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        for (const auto& m : snap.mods) {
+            if (m.state == fc::conflict::LifecycleState::Disabled) continue;
+            FcModAuditRecord rec{};
+            rec.struct_size = static_cast<uint32_t>(sizeof(FcModAuditRecord));
+            rec.abi_version = FC_SDK_ABI_VERSION;
+            std::snprintf(rec.mod_id, sizeof(rec.mod_id), "%s", m.id.c_str());
+            std::snprintf(rec.version, sizeof(rec.version), "%s", m.version.c_str());
+            rec.network_tier = static_cast<uint32_t>(m.network_tier);
+            switch (m.state) {
+                case fc::conflict::LifecycleState::Active:          rec.runtime_state = FC_MOD_STATE_ACTIVE; break;
+                case fc::conflict::LifecycleState::Partial:         rec.runtime_state = FC_MOD_STATE_PARTIAL; break;
+                case fc::conflict::LifecycleState::Yielded:         rec.runtime_state = FC_MOD_STATE_YIELDED; break;
+                case fc::conflict::LifecycleState::ConflictBlocked: rec.runtime_state = FC_MOD_STATE_CONFLICT_BLOCKED; break;
+                case fc::conflict::LifecycleState::OutdatedMod:     rec.runtime_state = FC_MOD_STATE_OUTDATED; break;
+                case fc::conflict::LifecycleState::AuditBlocked:    rec.runtime_state = FC_MOD_STATE_AUDIT_BLOCKED; break;
+                default:                                            rec.runtime_state = FC_MOD_STATE_FAILED; break;
+            }
+            const auto fit = manifest_fingerprints_.find(to_lower_ascii(m.id));
+            if (fit != manifest_fingerprints_.end() && fit->second.ok) {
+                std::memcpy(rec.package_sha256, fit->second.package_sha256, 32);
+                rec.has_gameplay_config = fit->second.has_gameplay_config ? 1u : 0u;
+                std::memcpy(rec.gameplay_config_sha256, fit->second.gameplay_config_sha256, 32);
+            }
+            records.push_back(rec);
+        }
+    }
+
+    *out_count = records.size();
+    if (!out_records) {
+        return FC_OK;
+    }
+    if (capacity < records.size()) {
+        return FC_ERR_BUFFER_TOO_SMALL;
+    }
+    for (size_t i = 0; i < records.size(); ++i) {
+        out_records[i] = records[i];
+    }
+    return FC_OK;
+}
+
+FcResult RuntimeHost::find_type_info_abi(const char* type_name, FcTypeInfoView* out_view) {
+    if (!type_name || !*type_name || !out_view) return FC_ERR_INVALID_ARG;
+    if (out_view->struct_size < sizeof(FcTypeInfoView)) return FC_ERR_BUFFER_TOO_SMALL;
+    if (!is_supported_abi_version(out_view->abi_version)) return FC_ERR_ABI_MISMATCH;
+
+    if (!ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto* te = rtti_catalog_.find_by_name(type_name);
+    if (!te) return FC_ERR_NOT_FOUND;
+
+    out_view->struct_size = static_cast<uint32_t>(sizeof(FcTypeInfoView));
+    out_view->abi_version = FC_SDK_ABI_VERSION;
+    out_view->type_info_va = te->type_info_va;
+    out_view->info_data_va = te->info_data_va;
+    out_view->super_va = te->super_va;
+    out_view->default_instance_va = te->default_instance_va;
+    out_view->total_size = te->total_size;
+    out_view->class_id = te->class_id;
+    out_view->field_count = static_cast<uint32_t>(te->fields.size());
+    out_view->is_class = te->is_class ? 1u : 0u;
+    std::snprintf(out_view->name, sizeof(out_view->name), "%s", te->name.c_str());
+    std::snprintf(out_view->super_name, sizeof(out_view->super_name), "%s", te->super_name.c_str());
+    return FC_OK;
+}
+
+FcResult RuntimeHost::find_type_field_abi(const char* type_name, const char* field_name, FcFieldInfoView* out_field) {
+    if (!type_name || !*type_name || !field_name || !*field_name || !out_field) return FC_ERR_INVALID_ARG;
+    if (out_field->struct_size < sizeof(FcFieldInfoView)) return FC_ERR_BUFFER_TOO_SMALL;
+    if (!is_supported_abi_version(out_field->abi_version)) return FC_ERR_ABI_MISMATCH;
+
+    if (!ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto* cur = rtti_catalog_.find_by_name(type_name);
+    if (!cur) return FC_ERR_NOT_FOUND;
+
+    std::unordered_set<uintptr_t> seen;
+    while (cur && seen.insert(cur->type_info_va).second) {
+        for (const auto& f : cur->fields) {
+            if (f.name == field_name) {
+                out_field->struct_size = static_cast<uint32_t>(sizeof(FcFieldInfoView));
+                out_field->abi_version = FC_SDK_ABI_VERSION;
+                out_field->offset = f.offset;
+                out_field->flags = f.flags;
+                out_field->field_type_va = f.field_type_va;
+                std::snprintf(out_field->name, sizeof(out_field->name), "%s", f.name.c_str());
+                std::snprintf(out_field->field_type_name, sizeof(out_field->field_type_name), "%s", f.field_type_name.c_str());
+                return FC_OK;
+            }
+        }
+        cur = cur->super_name.empty() ? nullptr : rtti_catalog_.find_by_name(cur->super_name);
+    }
+    return FC_ERR_NOT_FOUND;
+}
+
+FcResult RuntimeHost::get_settings_object_abi(const char* settings_type_name, void** out_instance) {
+    if (!settings_type_name || !*settings_type_name || !out_instance) return FC_ERR_INVALID_ARG;
+    *out_instance = nullptr;
+    if (!settings_service_.is_ready() || !ensure_rtti_catalog()) return FC_ERR_NOT_INITIALIZED;
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    fc::bf1::settings::SettingsInstanceEntry entry{};
+    if (!settings_service_.find_settings(rtti_catalog_, settings_type_name, entry)) {
+        return FC_ERR_NOT_FOUND;
+    }
+    *out_instance = reinterpret_cast<void*>(entry.instance_va);
+    return FC_OK;
+}
+
+FcResult RuntimeHost::enqueue_engine_task_abi(
+    FcEngineTaskCallback fn,
+    void*                user_data,
+    uint32_t             wait_for_completion,
+    uint32_t             timeout_ms) {
+    if (!fn) return FC_ERR_INVALID_ARG;
+    if (!camera_controller_.is_hooked()) return FC_ERR_NOT_INITIALIZED;
+    auto fut = ipc_server_.engine_queue().enqueue([fn, user_data]() {
+        fn(user_data);
+        return true;
+    });
+    if (wait_for_completion) {
+        const uint32_t wait_ms = (timeout_ms == 0) ? 3000u : timeout_ms;
+        if (fut.wait_for(std::chrono::milliseconds(wait_ms)) != std::future_status::ready) {
+            return FC_ERR_BUSY;
+        }
+    }
+    return FC_OK;
 }
 
 bool RuntimeHost::is_mod_enabled_query(const std::string& mod_id) {
@@ -675,7 +872,8 @@ bool RuntimeHost::load_mod(
     const FcResult res = init_fn(&host_api_);
     if (out_init_rc) *out_init_rc = res;
     if (res != FC_OK) {
-        // Automatic startup-barrier rollback: release all hooks & resources claimed during failed init
+        // Automatic startup-barrier rollback: release all hooks, IPC handlers & resources claimed during failed init
+        ipc_server_.unregister_all_mod_methods(effective_id);
         resource_registry_.rollback_mod(effective_id);
         FreeLibrary(hMod);
         if (res == FC_ERR_CONFLICT) {
@@ -745,8 +943,10 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         }
     }
 
-    // Safety net: ensure any hooks or resources still held by this mod are released before FreeLibrary.
-    resource_registry_.rollback_mod(target.manifest_id.empty() ? target.name : target.manifest_id);
+    // Safety net: ensure any IPC handlers, hooks or resources still held by this mod are released before FreeLibrary.
+    const std::string effective_id = target.manifest_id.empty() ? target.name : target.manifest_id;
+    ipc_server_.unregister_all_mod_methods(effective_id);
+    resource_registry_.rollback_mod(effective_id);
 
     if (target.handle) {
         FreeLibrary(target.handle);
@@ -754,140 +954,6 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
 
     fc::log::info("modhost", "unloaded C-ABI mod", {{"name", target.name}});
     return true;
-}
-
-bool RuntimeHost::has_active_capability(std::string_view cap_key) {
-    ensure_mod_resolution_plan();
-    const std::string norm = fc::conflict::normalize_resource_key(cap_key);
-    std::lock_guard<std::mutex> lk(mods_mu_);
-    for (const auto& m : mod_resolution_.mods) {
-        if (m.state != fc::conflict::LifecycleState::Active &&
-            m.state != fc::conflict::LifecycleState::Partial) {
-            continue;
-        }
-        for (const auto& c : m.claimed_resources) {
-            if (to_lower_ascii(c) == norm) return true;
-        }
-    }
-    return false;
-}
-
-void RuntimeHost::ensure_offline_lsx_bootstrap(bool ignore_external_env) {
-    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || (!ignore_external_env && has_external_lsx_bootstrap_env())) {
-        return;
-    }
-
-    set_offline_origin_env_if_missing();
-
-    wchar_t exe_buf[MAX_PATH * 4]{};
-    const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
-    if (exe_len == 0 || exe_len >= std::size(exe_buf)) {
-        return;
-    }
-    const std::filesystem::path game_dir = std::filesystem::path(std::wstring(exe_buf, exe_len)).parent_path();
-    const std::filesystem::path lsx_path = game_dir / L"2042LSX.dll";
-
-    std::error_code ec;
-    if (!std::filesystem::exists(lsx_path, ec)) {
-        fc::log::warn("runtime", "2042LSX.dll not found in game directory; pure offline LSX bootstrap skipped", {
-            {"expected_path", fc::pe::wide_to_utf8(lsx_path.wstring())}
-        });
-        return;
-    }
-
-    // Install reversible process-wide LoadLibraryExW redirect (covers both LoadLibraryW and
-    // LoadLibraryExW via kernelbase!LoadLibraryExW) so isolated mods under mods/<id>/ that look
-    // for 2042LSX.dll beside their own DLL transparently resolve to the Frost Compose offline
-    // datapack's canonical <game_dir>\2042LSX.dll without copying files into mods/ or <game_dir>.
-    const std::wstring lsx_wstr = lsx_path.wstring();
-    if (lsx_load_library_hook_id_ == 0 && lsx_wstr.size() + 1u < std::size(g_lsx_canonical_path)) {
-        std::wmemcpy(g_lsx_canonical_path, lsx_wstr.c_str(), lsx_wstr.size() + 1u);
-        HMODULE hKbase = GetModuleHandleW(L"kernelbase.dll");
-        if (!hKbase) hKbase = GetModuleHandleW(L"kernel32.dll");
-        FARPROC real_ll_ex_w = hKbase ? GetProcAddress(hKbase, "LoadLibraryExW") : nullptr;
-        if (real_ll_ex_w) {
-            uint64_t ll_hook_id = 0;
-            std::string ll_err;
-            if (inline_hooks_.install("fc_runtime",
-                                      reinterpret_cast<uintptr_t>(real_ll_ex_w),
-                                      reinterpret_cast<void*>(&lsx_load_library_ex_w_detour),
-                                      const_cast<void**>(&g_orig_load_library_ex_w),
-                                      nullptr, 0, -100, ll_hook_id, ll_err)) {
-                lsx_load_library_hook_id_ = ll_hook_id;
-                g_lsx_path_redirect_ready.store(true, std::memory_order_release);
-            } else {
-                fc::log::warn("runtime", "failed to hook LoadLibraryExW for offline 2042LSX.dll redirect", {
-                    {"err", ll_err}
-                });
-            }
-        }
-    }
-
-    HMODULE hWs2 = LoadLibraryW(L"ws2_32.dll");
-    FARPROC real_connect = hWs2 ? GetProcAddress(hWs2, "connect") : nullptr;
-    if (!real_connect) {
-        restore_offline_lsx_iat();
-        fc::log::warn("runtime", "failed to resolve ws2_32!connect for pure offline LSX bootstrap");
-        return;
-    }
-
-    // Install reversible process-wide inline hook on ws2_32!connect via InlineHookManager so BOTH
-    // dbdata.dll AND BF1OFFLINE.exe's internal LSX client (127.0.0.1:3215/3216) redirect to 2042LSX (30721).
-    // Pass &g_orig_ws2_connect directly so InlineHookManager publishes it BEFORE patching ws2_32!connect.
-    const uintptr_t target = reinterpret_cast<uintptr_t>(real_connect);
-    uint64_t hook_id = 0;
-    std::string hook_err;
-    if (inline_hooks_.install("fc_runtime", target, reinterpret_cast<void*>(&lsx_connect_detour),
-                              const_cast<void**>(&g_orig_ws2_connect), nullptr, 0, -100, hook_id, hook_err)) {
-        lsx_connect_hook_id_ = hook_id;
-    } else {
-        fc::log::warn("runtime", "failed to hook ws2_32!connect for pure offline LSX bootstrap", {
-            {"err", hook_err}
-        });
-    }
-
-    HMODULE hLsx = LoadLibraryExW(lsx_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!hLsx) {
-        restore_offline_lsx_iat();
-        fc::log::warn("runtime", "failed to load 2042LSX.dll for pure offline bootstrap", {
-            {"err", std::to_string(GetLastError())}
-        });
-        return;
-    }
-
-    auto lsx_init = reinterpret_cast<LsxInitFn>(reinterpret_cast<uintptr_t>(GetProcAddress(hLsx, "LSX_Init")));
-    if (!lsx_init) {
-        restore_offline_lsx_iat();
-        fc::log::warn("runtime", "2042LSX.dll missing LSX_Init export");
-        return;
-    }
-
-    const int rc = lsx_init();
-    if (rc == 0) {
-        g_lsx_redirect_ready.store(true, std::memory_order_release);
-        fc::log::info("runtime", "offline Origin/LSX bootstrap active (pure FC offline mode)", {
-            {"ws2_hooked", lsx_connect_hook_id_ != 0 ? "true" : "false"},
-            {"lsx_loader_redirect", lsx_load_library_hook_id_ != 0 ? "true" : "false"}
-        });
-    } else {
-        restore_offline_lsx_iat();
-        fc::log::warn("runtime", "2042LSX.dll LSX_Init returned non-zero", {{"rc", std::to_string(rc)}});
-    }
-}
-
-void RuntimeHost::restore_offline_lsx_iat() {
-    g_lsx_redirect_ready.store(false, std::memory_order_release);
-    g_lsx_path_redirect_ready.store(false, std::memory_order_release);
-    if (lsx_connect_hook_id_ != 0) {
-        inline_hooks_.uninstall(lsx_connect_hook_id_);
-        lsx_connect_hook_id_ = 0;
-    }
-    if (lsx_load_library_hook_id_ != 0) {
-        inline_hooks_.uninstall(lsx_load_library_hook_id_);
-        lsx_load_library_hook_id_ = 0;
-    }
-    InterlockedExchangePointer(&g_orig_ws2_connect, nullptr);
-    InterlockedExchangePointer(&g_orig_load_library_ex_w, nullptr);
 }
 
 void RuntimeHost::ensure_mod_resolution_plan() {
@@ -898,11 +964,18 @@ void RuntimeHost::ensure_mod_resolution_plan() {
 
     std::error_code ec;
     const std::filesystem::path rt_dir(runtime_dir_);
-    std::filesystem::path mods_dir = rt_dir / L"mods";
-    if (!std::filesystem::exists(mods_dir, ec)) {
-        mods_dir = rt_dir / L".." / L"mods";
+    const std::wstring env_mods = get_env_wstr(L"FC_MODS_DIR");
+    std::filesystem::path mods_dir;
+    if (!env_mods.empty()) {
+        mods_dir = std::filesystem::path(env_mods);
+    } else {
+        mods_dir = rt_dir / L"mods";
+        if (!std::filesystem::exists(mods_dir, ec)) {
+            mods_dir = rt_dir / L".." / L"mods";
+        }
     }
     std::vector<fc::conflict::ModManifest> manifests;
+    std::unordered_map<std::string, fc::audit::ModFingerprintResult> fingerprints;
     std::unordered_map<std::string, std::wstring> dll_paths;
     std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
 
@@ -973,6 +1046,10 @@ void RuntimeHost::ensure_mod_resolution_plan() {
                     fc::conflict::extract_rule_claims_from_json(rule_raw, m.capabilities);
                 }
             }
+            fc::audit::ModFingerprintResult fp_res{};
+            if (fc::audit::compute_mod_fingerprint(dir.wstring(), m, fp_res)) {
+                fingerprints[low_id] = std::move(fp_res);
+            }
             manifests.push_back(std::move(m));
         }
     }
@@ -984,6 +1061,14 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
 
     auto plan = fc::conflict::solve_mod_graph(manifests, force_launch);
+    for (auto& st : plan.mods) {
+        const auto fit = fingerprints.find(to_lower_ascii(st.id));
+        if (fit != fingerprints.end() && fit->second.ok) {
+            st.package_sha256 = fit->second.package_sha256_hex;
+            st.has_gameplay_config = fit->second.has_gameplay_config;
+            st.gameplay_config_sha256 = fit->second.gameplay_config_sha256_hex;
+        }
+    }
     resource_registry_.seed_manifests(manifests);
     fc::log::info("modhost", "resolved unified mod dependency & conflict plan", {
         {"mods_discovered", std::to_string(plan.mods.size())},
@@ -1017,6 +1102,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
 
     std::lock_guard<std::mutex> lk(mods_mu_);
     mod_resolution_ = std::move(plan);
+    manifest_fingerprints_ = std::move(fingerprints);
     manifest_dll_paths_ = std::move(dll_paths);
     manifest_rule_paths_ = std::move(rule_paths);
     mod_plan_resolved_ = true;
@@ -1159,15 +1245,6 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         std::lock_guard<std::mutex> lk(mods_mu_);
         for (const auto& id : mod_resolution_.load_order) {
             const std::string low_id = to_lower_ascii(id);
-            bool already_loaded = false;
-            for (const auto& lm : loaded_mods_) {
-                if (to_lower_ascii(lm.manifest_id) == low_id) {
-                    already_loaded = true;
-                    break;
-                }
-            }
-            if (already_loaded) continue;
-
             const auto* st = static_cast<const fc::conflict::ResolvedModState*>(nullptr);
             for (const auto& m : mod_resolution_.mods) {
                 if (to_lower_ascii(m.id) == low_id) {
@@ -1288,12 +1365,19 @@ void RuntimeHost::register_ipc_methods() {
             std::lock_guard<std::mutex> mlk(mods_mu_);
             mod_count = loaded_mods_.size();
         }
+        const auto lsx_tel = offline_bootstrap_.telemetry();
+        const std::string dbdata_path = query_loaded_module_path_utf8(L"dbdata.dll");
+        const std::string lsx2042_path = query_loaded_module_path_utf8(L"2042LSX.dll");
         std::lock_guard<std::mutex> lk(state_mu_);
         out_res = "{"
             "\"version\":" + fc::json::quote(kRuntimeVersion) + ","
+            "\"instance_id\":" + fc::json::quote(instance_id_) + ","
+            "\"ipc_pipe\":" + fc::json::quote(fc::pe::wide_to_utf8(ipc_pipe_name_)) + ","
             "\"pid\":" + std::to_string(GetCurrentProcessId()) + ","
             "\"module\":" + fc::json::quote(host_fingerprint_.module_name) + ","
             "\"module_path\":" + fc::json::quote(host_fingerprint_.file_path_utf8) + ","
+            "\"dbdata_path\":" + fc::json::quote(dbdata_path) + ","
+            "\"legacy_2042lsx_loaded\":" + std::string(lsx2042_path.empty() ? "false" : "true") + ","
             "\"file_size\":" + std::to_string(host_fingerprint_.file_size) + ","
             "\"sha256\":" + fc::json::quote(host_fingerprint_.sha256_hex) + ","
             "\"time_date_stamp\":" + fc::json::hex_u64(host_fingerprint_.time_date_stamp) + ","
@@ -1304,6 +1388,27 @@ void RuntimeHost::register_ipc_methods() {
             "\"rtti_probed\":" + std::string(rtti_probed_ ? "true" : "false") + ","
             "\"rtti_type_count\":" + std::to_string(rtti_catalog_.types.size()) + ","
             "\"first_type_info_ptr_rva\":" + fc::json::hex_u64(rtti_catalog_.discovery.first_type_info_ptr_rva) + ","
+            "\"offline_platform\":{"
+                "\"active\":" + std::string(lsx_tel.active ? "true" : "false") + ","
+                "\"lsx_port\":" + std::to_string(lsx_tel.lsx_port) + ","
+                "\"persona_id\":" + std::to_string(lsx_tel.persona_id) + ","
+                "\"user_id\":" + std::to_string(lsx_tel.user_id) + ","
+                "\"player_name\":" + fc::json::quote(lsx_tel.player_name) + ","
+                "\"ws2_hooked\":" + std::string(lsx_tel.ws2_hooked ? "true" : "false") + ","
+                "\"reg_virtualized\":" + std::string(lsx_tel.reg_virtualizer_ready ? "true" : "false") + ","
+                "\"lsx_connections\":" + std::to_string(lsx_tel.lsx_connections) + ","
+                "\"lsx_requests\":" + std::to_string(lsx_tel.lsx_requests) + ","
+                "\"license_served\":" + std::string(lsx_tel.license_served ? "true" : "false") + ","
+                "\"license_missing\":" + std::string(lsx_tel.license_missing ? "true" : "false") +
+            "},"
+            "\"lifecycle_qpc\":{"
+                "\"stage0_ready\":" + std::to_string(stage0_ready_qpc_.load(std::memory_order_acquire)) + ","
+                "\"first_reg_query\":" + std::to_string(lsx_tel.first_reg_query_qpc) + ","
+                "\"first_lsx_connect\":" + std::to_string(lsx_tel.first_lsx_connect_qpc) + ","
+                "\"stage1_unpacked\":" + std::to_string(stage1_unpacked_qpc_.load(std::memory_order_acquire)) + ","
+                "\"engine_ready\":" + std::to_string(engine_ready_qpc_.load(std::memory_order_acquire)) + ","
+                "\"mods_ready\":" + std::to_string(mods_ready_qpc_.load(std::memory_order_acquire)) +
+            "},"
             "\"log_path\":" + fc::json::quote(fc::pe::wide_to_utf8(fc::log::Logger::instance().log_path())) +
             "}";
         return true;
@@ -2361,6 +2466,64 @@ void RuntimeHost::register_ipc_methods() {
         return true;
     });
 
+    ipc_server_.register_method("list_settings", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!settings_service_.is_ready()) {
+            err = "SettingsManager not initialized";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "RTTI catalog not initialized";
+            return false;
+        }
+        std::string filter;
+        fc::json::extract_string_param(params, "filter", filter);
+        const std::string filter_low = to_lower_ascii(filter);
+
+        std::vector<fc::bf1::settings::SettingsInstanceEntry> entries;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            if (!settings_service_.list_settings(rtti_catalog_, entries)) {
+                err = "failed to enumerate live SystemSettings";
+                return false;
+            }
+        }
+
+        std::ostringstream oss;
+        oss << "{\"settings_manager_rva\":" << fc::json::hex_u64(settings_service_.settings_manager_ptr_rva())
+            << ",\"settings_manager_va\":" << fc::json::hex_u64(settings_service_.settings_manager_instance())
+            << ",\"total\":" << entries.size()
+            << ",\"items\":[";
+        bool first = true;
+        for (const auto& e : entries) {
+            if (!filter_low.empty() && to_lower_ascii(e.type_name).find(filter_low) == std::string::npos) {
+                continue;
+            }
+            if (!first) oss << ",";
+            first = false;
+            oss << "{\"name\":" << fc::json::quote(e.type_name)
+                << ",\"instance_va\":" << fc::json::hex_u64(e.instance_va)
+                << ",\"size\":" << e.total_size
+                << ",\"fields\":" << e.field_count << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("inspect_settings", [this](const std::string& params, std::string& out_res, std::string& err) {
+        std::string name;
+        if (!fc::json::extract_string_param(params, "name", name) || name.empty()) {
+            err = "missing required parameter: name";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "RTTI catalog not initialized";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(state_mu_);
+        return settings_service_.inspect_settings_json(rtti_catalog_, name, out_res, err);
+    });
+
     ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string&) {
         request_async_unload();
         out_res = "{\"unloading\":true}";
@@ -2399,12 +2562,14 @@ void RuntimeHost::shutdown_internal() {
         if (it->shutdown_fn) {
             it->shutdown_fn();
         }
-        resource_registry_.rollback_mod(it->manifest_id.empty() ? it->name : it->manifest_id);
+        const std::string eid = it->manifest_id.empty() ? it->name : it->manifest_id;
+        ipc_server_.unregister_all_mod_methods(eid);
+        resource_registry_.rollback_mod(eid);
     }
 
-    // 2. Unhook engine hooks & centralized mod inline hooks before FreeLibrary.
-    restore_offline_lsx_iat();
+    // 2. Unhook engine hooks, Stage 0 offline bootstrap & centralized mod inline hooks before FreeLibrary.
     camera_controller_.shutdown();
+    offline_bootstrap_.shutdown(inline_hooks_);
     inline_hooks_.shutdown();
     resource_registry_.clear();
 
@@ -2415,6 +2580,8 @@ void RuntimeHost::shutdown_internal() {
             fc::log::info("modhost", "unloaded C-ABI mod on shutdown", {{"name", it->name}});
         }
     }
+
+    settings_service_.shutdown();
     asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();

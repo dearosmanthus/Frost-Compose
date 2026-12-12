@@ -3,12 +3,15 @@
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/camera/camera_controller.hpp"
 #include "bf1/factory/world_composer.hpp"
+#include "bf1/lsx/offline_bootstrap.hpp"
+#include "bf1/settings/settings_service.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "bf1/world/world_service.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
 #include "core/inline_hook.hpp"
 #include "core/ipc_server.hpp"
+#include "core/mod_audit.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
 #include "sdk/fc_sdk.h"
@@ -43,9 +46,19 @@ public:
 
     fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
     fc::bf1::world::WorldService&      world_service() noexcept { return world_service_; }
+    fc::bf1::settings::SettingsService& settings_service() noexcept { return settings_service_; }
     fc::core::ResourceRegistry&        resource_registry() noexcept { return resource_registry_; }
+    fc::ipc::PipeServer&               ipc_server() noexcept { return ipc_server_; }
     bool                               get_local_player_pos_on_engine_thread(float out_pos[3]);
     bool                               is_mod_enabled_query(const std::string& mod_id);
+
+    /* ABI v3 host service implementations */
+    FcResult get_loaded_mods_manifest_abi(FcModAuditRecord* out_records, size_t capacity, size_t* out_count);
+    FcResult find_type_info_abi(const char* type_name, FcTypeInfoView* out_view);
+    FcResult find_type_field_abi(const char* type_name, const char* field_name, FcFieldInfoView* out_field);
+    FcResult get_settings_object_abi(const char* settings_type_name, void** out_instance);
+    FcResult enqueue_engine_task_abi(FcEngineTaskCallback fn, void* user_data,
+                                     uint32_t wait_for_completion, uint32_t timeout_ms);
 
 private:
     RuntimeHost() : resource_registry_(&inline_hooks_) {}
@@ -64,9 +77,6 @@ private:
                   const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
     bool unload_mod(const std::string& name, std::string& out_err);
     fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
-    bool has_active_capability(std::string_view cap_key);
-    void ensure_offline_lsx_bootstrap(bool ignore_external_env = false);
-    void restore_offline_lsx_iat();
     void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_manifest_rules_if_present();
@@ -75,12 +85,17 @@ private:
 
     HMODULE                          self_module_ = nullptr;
     std::wstring                     runtime_dir_;
+    std::string                      instance_id_;
+    std::wstring                     ipc_pipe_name_;
     std::atomic<bool>                initialized_{false};
     std::atomic<bool>                shutting_down_{false};
     std::atomic<bool>                unload_requested_{false};
+    std::atomic<int64_t>             stage0_ready_qpc_{0};
+    std::atomic<int64_t>             stage1_unpacked_qpc_{0};
+    std::atomic<int64_t>             engine_ready_qpc_{0};
+    std::atomic<int64_t>             mods_ready_qpc_{0};
 
-    uint64_t                         lsx_connect_hook_id_ = 0;
-    uint64_t                         lsx_load_library_hook_id_ = 0;
+    fc::bf1::lsx::OfflineBootstrap   offline_bootstrap_;
 
     mutable std::mutex               state_mu_;
     fc::pe::ModuleFingerprint        host_fingerprint_;
@@ -90,6 +105,7 @@ private:
     mutable std::mutex                             mods_mu_;
     std::vector<LoadedMod>                         loaded_mods_;
     fc::conflict::ResolutionResult                                   mod_resolution_;
+    std::unordered_map<std::string, fc::audit::ModFingerprintResult> manifest_fingerprints_;
     std::unordered_map<std::string, std::wstring>                    manifest_dll_paths_;
     std::unordered_map<std::string, std::vector<std::wstring>>       manifest_rule_paths_;
     bool                                                             mod_plan_resolved_ = false;
@@ -100,8 +116,9 @@ private:
     fc::core::InlineHookManager       inline_hooks_;
     fc::core::ResourceRegistry        resource_registry_;
     fc::ipc::PipeServer               ipc_server_;
-    fc::bf1::world::WorldService      world_service_;
-    fc::bf1::factory::WorldComposer   world_composer_;
+    fc::bf1::world::WorldService       world_service_;
+    fc::bf1::settings::SettingsService settings_service_;
+    fc::bf1::factory::WorldComposer    world_composer_;
     fc::bf1::assets::AssetComposer    asset_composer_;
     fc::bf1::camera::CameraController camera_controller_;
     uint64_t                          composer_frame_cb_id_ = 0;

@@ -18,7 +18,7 @@ public sealed class FrostIpcClient : IDisposable
     public const string DefaultPipeName = "FrostCompose";
     public const int MaxMessageBytes = 4 * 1024 * 1024;
 
-    private readonly string _pipeName;
+    private string _pipeName;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _nextId;
 
@@ -29,7 +29,23 @@ public sealed class FrostIpcClient : IDisposable
 
     public FrostIpcClient(string pipeName = DefaultPipeName)
     {
-        _pipeName = pipeName;
+        _pipeName = NormalizePipeName(pipeName);
+    }
+
+    public string PipeName => _pipeName;
+
+    public void SetTarget(string pipeName)
+    {
+        _pipeName = NormalizePipeName(pipeName);
+    }
+
+    private static string NormalizePipeName(string pipeName)
+    {
+        if (string.IsNullOrWhiteSpace(pipeName)) return DefaultPipeName;
+        const string prefix = @"\\.\pipe\";
+        return pipeName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? pipeName[prefix.Length..]
+            : pipeName;
     }
 
     public static string BuildRequestJson(int id, string method, object? parameters = null)

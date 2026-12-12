@@ -76,6 +76,9 @@ public:
     PipeServer& operator=(const PipeServer&) = delete;
 
     void register_method(const std::string& name, MethodHandler handler);
+    bool register_mod_method(const std::string& mod_id, const std::string& method_name, MethodHandler handler);
+    bool unregister_mod_method(const std::string& mod_id, const std::string& method_name);
+    size_t unregister_all_mod_methods(const std::string& mod_id);
 
     bool start(const std::wstring& pipe_name = kDefaultPipeName);
     void stop();
@@ -91,7 +94,8 @@ private:
 
     std::wstring pipe_name_;
     std::atomic<bool> running_{false};
-    void* stop_event_ = nullptr; // Win32 HANDLE
+    void* stop_event_ = nullptr;   // Win32 HANDLE
+    void* initial_pipe_ = nullptr; // Win32 HANDLE created synchronously in start()
     std::thread worker_;
 
     mutable std::mutex mu_;

@@ -68,14 +68,6 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button Content="切回原版"
-                                Style="{StaticResource SecondaryButton}"
-                                Height="38"
-                                Padding="16,0"
-                                Margin="0,0,10,0"
-                                Visibility="{Binding ShowSwitchToVanilla, Converter={StaticResource BoolToVis}}"
-                                Command="{Binding SwitchToVanillaCommand}"/>
-
                         <Button Content="查看冲突"
                                 Style="{StaticResource SecondaryButton}"
                                 Height="38"
@@ -192,25 +184,6 @@
                                 MinWidth="68"
                                 Click="ImportDatapack_Click"/>
                     </Grid>
-
-                    <!-- Vanilla Backup Row -->
-                    <StackPanel Visibility="{Binding ShowBackupRow, Converter={StaticResource BoolToVis}}">
-                        <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
-                        <Grid Margin="20,15">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="108"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="原版备份"
-                                       Style="{StaticResource BodyText}"
-                                       VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1"
-                                       Text="{Binding VanillaBackupStatusText}"
-                                       Style="{StaticResource SecondaryText}"
-                                       VerticalAlignment="Center"
-                                       Margin="12,0,0,0"/>
-                        </Grid>
-                    </StackPanel>
                 </StackPanel>
             </Border>
 
@@ -230,7 +203,7 @@
                             <Border Style="{StaticResource HelpQuestionBadge}"
                                     Margin="8,0,0,0"
                                     VerticalAlignment="Center"
-                                    ToolTip="您的账号信息将始终保持在本地游戏目录，不会上传或发送到任何外部服务器。">
+                                    ToolTip="EA 账号密码经 Windows DPAPI 加密保存于当前用户本地目录，仅在本机授权缓存缺失或刷新时用于直接获取 Denuvo 授权，绝不写入游戏目录。">
                                 <TextBlock Text="?"
                                            FontFamily="{StaticResource FontUi}"
                                            FontSize="11"
@@ -278,12 +251,16 @@
                              Style="{StaticResource FluentTextBox}"
                              Text="{Binding CredentialsPlayerName, UpdateSourceTrigger=PropertyChanged}"/>
 
-                    <Button Grid.Row="6" Grid.Column="1"
-                            Content="保存"
-                            Style="{StaticResource PrimaryButton}"
-                            HorizontalAlignment="Right"
-                            MinWidth="88"
-                            Click="SaveCredentials_Click"/>
+                    <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Content="清除授权缓存"
+                                Style="{StaticResource SubtleButton}"
+                                Margin="0,0,8,0"
+                                Click="ClearLicenseCache_Click"/>
+                        <Button Content="保存"
+                                Style="{StaticResource PrimaryButton}"
+                                MinWidth="88"
+                                Click="SaveCredentials_Click"/>
+                    </StackPanel>
                 </Grid>
             </Expander>
 

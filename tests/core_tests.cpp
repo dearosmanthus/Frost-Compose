@@ -1,19 +1,27 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/factory/world_composer.hpp"
+#include "bf1/lsx/lsx_crypto.hpp"
+#include "bf1/lsx/native_lsx_server.hpp"
+#include "bf1/lsx/offline_bootstrap.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
 #include "core/inline_hook.hpp"
+#include "core/startup_headroom.hpp"
 #include "core/ipc_server.hpp"
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/mod_audit.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
 #include "core/vtable_hook.hpp"
-
-#include <windows.h>
 
 #include <atomic>
 #include <cstring>
@@ -135,6 +143,25 @@ void test_pattern_scanner() {
     EXPECT_TRUE(target == instr_va + 7 + 0x10);
 }
 
+void test_startup_headroom() {
+    const auto anchor = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    void* held = nullptr;
+    MEMORY_BASIC_INFORMATION region{};
+    {
+        fc::core::StartupHeadroom headroom;
+        EXPECT_TRUE(!headroom.reserve(0));
+        EXPECT_TRUE(headroom.reserve(anchor));
+        EXPECT_TRUE(!headroom.reserve(anchor));
+        EXPECT_TRUE(VirtualQuery(headroom.base(), &region, sizeof(region)) != 0);
+        EXPECT_TRUE(region.State == MEM_RESERVE && region.AllocationProtect == PAGE_NOACCESS);
+        EXPECT_TRUE(headroom.release() && !headroom.base());
+        EXPECT_TRUE(headroom.release());
+        EXPECT_TRUE(headroom.reserve(anchor));
+        held = headroom.base();
+    }
+    EXPECT_TRUE(VirtualQuery(held, &region, sizeof(region)) != 0 && region.State == MEM_FREE);
+}
+
 void test_hook_hub() {
     uint8_t dummy_code_a[8] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83};
     uint8_t dummy_code_b[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
@@ -205,6 +232,10 @@ void test_ipc_server() {
 
     EXPECT_TRUE(srv.start(pipe_name));
     Sleep(50);
+
+    // Duplicate pipe name must fail closed at kernel level (FILE_FLAG_FIRST_PIPE_INSTANCE)
+    fc::ipc::PipeServer dup_srv;
+    EXPECT_TRUE(!dup_srv.start(pipe_name));
 
     // Client 1: valid ping
     std::string resp;
@@ -569,7 +600,7 @@ void test_conflict_solver_shared_vectors() {
     };
 
     const auto vec_objs = split_array(vectors_arr);
-    EXPECT_TRUE(vec_objs.size() == 10u);
+    EXPECT_TRUE(vec_objs.size() == 14u);
 
     for (const auto& vobj : vec_objs) {
         std::string vname;
@@ -620,6 +651,16 @@ void test_conflict_solver_shared_vectors() {
             std::string exp_st;
             if (fc::json::extract_string_param(exp_states_obj, m.id, exp_st)) {
                 EXPECT_TRUE(std::string(lifecycle_state_to_string(m.state)) == exp_st);
+            }
+        }
+
+        std::string exp_tiers_obj;
+        if (fc::json::extract_raw_param(exp_obj, "network_tiers", exp_tiers_obj)) {
+            for (const auto& m : res.mods) {
+                std::string exp_tier;
+                if (fc::json::extract_string_param(exp_tiers_obj, m.id, exp_tier)) {
+                    EXPECT_TRUE(std::string(network_tier_to_string(m.network_tier)) == exp_tier);
+                }
             }
         }
 
@@ -825,14 +866,18 @@ void test_declarative_rules_extraction_and_conflict() {
     })";
 
     ModManifest a{};
+    a.schema_version = kRequiredManifestSchemaVersion;
     a.id = "rule-mod-a";
     a.enabled = true;
+    a.network = {true, "both", "gameplay_shared", false};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_a, a.capabilities));
     EXPECT_TRUE(a.capabilities.size() == 3u);
 
     ModManifest b{};
+    b.schema_version = kRequiredManifestSchemaVersion;
     b.id = "rule-mod-b";
     b.enabled = true;
+    b.network = {true, "both", "gameplay_shared", false};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_b, b.capabilities));
     EXPECT_TRUE(b.capabilities.size() == 3u);
 
@@ -851,83 +896,323 @@ void test_declarative_rules_extraction_and_conflict() {
     EXPECT_TRUE(shared_adds == 1);       // additive soldier part coexists cleanly
 }
 
-using TestLoadLibraryExWFn = HMODULE (WINAPI*)(LPCWSTR, HANDLE, DWORD);
-void* volatile g_test_orig_ll_ex_w = nullptr;
-std::atomic<int> g_test_ll_redirect_hits{0};
+void test_mod_audit_and_fingerprint() {
+    namespace fs = std::filesystem;
+    using namespace fc::conflict;
+    using namespace fc::audit;
 
-HMODULE WINAPI test_ll_ex_w_detour(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    void* raw = InterlockedCompareExchangePointer(&g_test_orig_ll_ex_w, nullptr, nullptr);
-    auto orig = reinterpret_cast<TestLoadLibraryExWFn>(reinterpret_cast<uintptr_t>(raw));
-    if (lpLibFileName && wcsstr(lpLibFileName, L"__fc_synthetic_2042LSX_test__.dll") != nullptr) {
-        g_test_ll_redirect_hits.fetch_add(1, std::memory_order_acq_rel);
-        return orig(L"kernel32.dll", nullptr, 0);
+    // 1. Audit rejects visual_only declaring a world rule
+    ModManifest bad_visual{};
+    bad_visual.schema_version = kRequiredManifestSchemaVersion;
+    bad_visual.id = "sneaky-visual";
+    bad_visual.network = {true, "client_only", "visual_only", false};
+    bad_visual.capabilities.push_back({"rule:world:static:wall", "replace", ""});
+    const auto bad_res = audit_mod_manifest(bad_visual);
+    EXPECT_TRUE(!bad_res.ok && bad_res.audit_violation);
+
+    // 2. Deterministic SHA-256 PackageHash & personal config isolation
+    const fs::path tmp_dir = fs::temp_directory_path() / L"fc_test_mod_fingerprint_v02";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir / L"assets", ec);
+    fs::create_directories(tmp_dir / L"runtime", ec);
+
+    auto write_str = [](const fs::path& p, const std::string& s) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+
+    const std::string manifest_txt = R"({"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}})";
+    write_str(tmp_dir / L"mod.json", manifest_txt);
+    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"white"})");
+    write_str(tmp_dir / L"runtime" / L"debug.pdb", "ignored pdb symbols");
+    write_str(tmp_dir / L"config.json", R"({"hotkey":"F1"})");
+
+    ModManifest m{};
+    EXPECT_TRUE(parse_mod_manifest_json(manifest_txt, m));
+
+    ModFingerprintResult fp1{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp1));
+    EXPECT_TRUE(fp1.ok && fp1.package_sha256_hex.size() == 64u);
+    EXPECT_TRUE(fp1.hashed_file_count == 2u); // mod.json + assets/skin.json (pdb & config excluded)
+    EXPECT_TRUE(!fp1.has_gameplay_config);
+
+    // Changing personal config.json (sync_config=false) and debug.pdb MUST NOT alter PackageHash
+    write_str(tmp_dir / L"config.json", R"({"hotkey":"F9"})");
+    write_str(tmp_dir / L"runtime" / L"debug.pdb", "changed pdb bytes");
+    ModFingerprintResult fp2{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp2));
+    EXPECT_TRUE(fp2.package_sha256_hex == fp1.package_sha256_hex);
+
+    // Changing 1 byte in assets/skin.json MUST alter PackageHash immediately
+    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"black"})");
+    ModFingerprintResult fp3{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp3));
+    EXPECT_TRUE(fp3.package_sha256_hex != fp1.package_sha256_hex);
+
+    // Enabling sync_config=true hashes config.json into GameplayConfigHash separately
+    m.network.sync_config = true;
+    ModFingerprintResult fp4{};
+    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp4));
+    EXPECT_TRUE(fp4.has_gameplay_config && fp4.gameplay_config_sha256_hex.size() == 64u);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+void test_mod_ipc_routing() {
+    fc::ipc::PipeServer srv;
+    srv.register_method("ping", [](const std::string&, std::string& out, std::string&) {
+        out = R"({"ok":true})";
+        return true;
+    });
+
+    // Invalid tokens rejected
+    EXPECT_TRUE(!srv.register_mod_method("", "hello", [](const std::string&, std::string&, std::string&) { return true; }));
+    EXPECT_TRUE(!srv.register_mod_method("bad/id", "hello", [](const std::string&, std::string&, std::string&) { return true; }));
+
+    EXPECT_TRUE(srv.register_mod_method("demo-mod", "echo", [](const std::string& params, std::string& out, std::string&) {
+        out = R"({"echo":)" + fc::json::quote(params) + "}";
+        return true;
+    }));
+
+    const std::wstring pipe = LR"(\\.\pipe\FrostCompose_ModIpcTest_)" + std::to_wstring(GetCurrentProcessId());
+    EXPECT_TRUE(srv.start(pipe));
+    Sleep(50);
+
+    std::string resp;
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":1,"method":"mod:demo-mod.echo","params":{"v":42}})", resp));
+    EXPECT_TRUE(resp.find("\"echo\"") != std::string::npos);
+
+    // Built-in ping unaffected
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":2,"method":"ping"})", resp));
+    EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+
+    // Unregister all handlers for demo-mod removes mod:demo-mod.echo cleanly
+    EXPECT_TRUE(srv.unregister_all_mod_methods("demo-mod") == 1u);
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":3,"method":"mod:demo-mod.echo"})", resp));
+    EXPECT_TRUE(resp.find("\"error\"") != std::string::npos);
+
+    srv.stop();
+}
+
+void test_lsx_crypto_m1_vectors() {
+    using namespace fc::bf1::lsx;
+
+    // Exact M1-captured handshake vector from BF1OFFLINE.exe Run 2 CONN#1
+    std::string resp_hex;
+    EXPECT_TRUE(encrypt_lsx_hex(kHandshakeKey, "cacf897a20b6d612ad0c05e011df52bb", resp_hex));
+    EXPECT_TRUE(resp_hex == "5c52e8cad4f98994fe6f70983a747f36dfed364c78fe236f0bc551024e21e048954f64f2e4e86e9eee82d20216684899");
+
+    std::string accepted_hex;
+    EXPECT_TRUE(encrypt_lsx_hex(kHandshakeKey, "bace894187655ac376adec37a981821d", accepted_hex));
+    EXPECT_TRUE(accepted_hex == "280bf90a06c1348de4a249fb17ea4c8ff7a461a0811d5019e3b5368cb86f4cd1954f64f2e4e86e9eee82d20216684899");
+
+    std::array<uint8_t, 16> sess_key{};
+    EXPECT_TRUE(derive_session_key_from_accepted_response(accepted_hex, sess_key));
+
+    // Decrypt exact M1-captured GetConfig ciphertext from CONN#1
+    std::string plain;
+    EXPECT_TRUE(decrypt_lsx_hex(
+        sess_key,
+        "cb91f3baac848d3fe0f3ec15815dab2cb968ba3e850836f408fabb2ece899363bceec6b7ddc478270d193320700c4eb9c880c659458f39a60224f71afa20a7c4f50b030207428eb937864cc9be04cbc10cf6f30c8573734a605985b169a159a0",
+        plain));
+    EXPECT_TRUE(plain == R"(<LSX><Request recipient="EbisuSDK" id="2"><GetConfig version="3"/></Request></LSX>)");
+}
+
+void test_native_lsx_server_loopback_and_dual_instance() {
+    using namespace fc::bf1::lsx;
+    namespace fs = std::filesystem;
+
+    // Create isolated temporary license cache file
+    const fs::path lic_path = fs::temp_directory_path() / L"fc_test_lsx_lic_1026023.lic";
+    {
+        std::ofstream ofs(lic_path, std::ios::trunc);
+        ofs << "1026023||TEST_MACHINE_GAME_TOKEN_XYZ_12345\n";
     }
-    return orig(lpLibFileName, hFile, dwFlags);
-}
 
-using TestWs2ConnectFn = int (WINAPI*)(uintptr_t, const void*, int);
-void* volatile g_test_orig_ws2_connect = nullptr;
+    NativeLsxConfig cfg_a{};
+    cfg_a.player_name = "HostAlpha";
+    cfg_a.persona_id = 1201610001ULL;
+    cfg_a.user_id = 1001006900001ULL;
+    cfg_a.license_cache_path = lic_path.wstring();
 
-int WINAPI test_ws2_connect_detour(uintptr_t s, const void* name, int namelen) {
-    void* raw = InterlockedCompareExchangePointer(&g_test_orig_ws2_connect, nullptr, nullptr);
-    auto orig = reinterpret_cast<TestWs2ConnectFn>(reinterpret_cast<uintptr_t>(raw));
-    return orig(s, name, namelen);
-}
+    NativeLsxConfig cfg_b{};
+    cfg_b.player_name = "ClientBeta";
+    cfg_b.persona_id = 1201610002ULL;
+    cfg_b.user_id = 1001006900002ULL;
+    cfg_b.license_cache_path = lic_path.wstring();
 
-void test_inline_hook_win32_loader_and_ws2_prologues() {
-    fc::core::InlineHookManager mgr;
-
-    HMODULE hKbase = GetModuleHandleW(L"kernelbase.dll");
-    if (!hKbase) hKbase = GetModuleHandleW(L"kernel32.dll");
-    FARPROC pLoadLibExW = hKbase ? GetProcAddress(hKbase, "LoadLibraryExW") : nullptr;
-    EXPECT_TRUE(pLoadLibExW != nullptr);
-
-    HMODULE hWs2 = LoadLibraryW(L"ws2_32.dll");
-    FARPROC pConnect = hWs2 ? GetProcAddress(hWs2, "connect") : nullptr;
-    EXPECT_TRUE(pConnect != nullptr);
-
-    uint8_t orig_ll_bytes[16]{};
-    uint8_t orig_ws2_bytes[16]{};
-    std::memcpy(orig_ll_bytes, reinterpret_cast<const void*>(pLoadLibExW), sizeof(orig_ll_bytes));
-    std::memcpy(orig_ws2_bytes, reinterpret_cast<const void*>(pConnect), sizeof(orig_ws2_bytes));
-
-    uint64_t ll_id = 0;
-    uint64_t ws2_id = 0;
+    NativeLsxServer srv_a;
+    NativeLsxServer srv_b;
     std::string err;
-    g_test_ll_redirect_hits.store(0, std::memory_order_release);
+    EXPECT_TRUE(srv_a.start(cfg_a, err));
+    EXPECT_TRUE(srv_b.start(cfg_b, err));
+    EXPECT_TRUE(srv_a.port() != 0 && srv_b.port() != 0);
+    EXPECT_TRUE(srv_a.port() != srv_b.port()); // Simultaneous dynamic ports never collide
 
-    EXPECT_TRUE(mgr.install("test_host", reinterpret_cast<uintptr_t>(pLoadLibExW),
-                            reinterpret_cast<void*>(&test_ll_ex_w_detour),
-                            const_cast<void**>(&g_test_orig_ll_ex_w),
-                            nullptr, 0, -100, ll_id, err));
-    EXPECT_TRUE(ll_id != 0);
+    auto run_client_handshake = [](uint16_t port, const std::string& expected_name,
+                                   uint64_t expected_persona, bool check_license) -> bool {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        if (connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            closesocket(s);
+            return false;
+        }
+        auto recv_nul = [&](std::string& out) -> bool {
+            out.clear();
+            char ch = 0;
+            while (true) {
+                int n = recv(s, &ch, 1, 0);
+                if (n <= 0) return false;
+                if (ch == '\0') return true;
+                out.push_back(ch);
+            }
+        };
+        auto send_nul = [&](const std::string& m) -> bool {
+            std::string w = m;
+            w.push_back('\0');
+            return send(s, w.data(), static_cast<int>(w.size()), 0) == static_cast<int>(w.size());
+        };
 
-    EXPECT_TRUE(mgr.install("test_host", reinterpret_cast<uintptr_t>(pConnect),
-                            reinterpret_cast<void*>(&test_ws2_connect_detour),
-                            const_cast<void**>(&g_test_orig_ws2_connect),
-                            nullptr, 0, -100, ws2_id, err));
-    EXPECT_TRUE(ws2_id != 0);
+        std::string challenge;
+        if (!recv_nul(challenge) || challenge.find("<Challenge") == std::string::npos) { closesocket(s); return false; }
 
-    // Call LoadLibraryExW with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1100)
-    // on a nonexistent path; detour should intercept and redirect cleanly.
-    HMODULE redirected = LoadLibraryExW(
-        L"Z:\\__fc_nonexistent_dir__\\__fc_synthetic_2042LSX_test__.dll",
-        nullptr,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    EXPECT_TRUE(redirected != nullptr);
-    EXPECT_TRUE(g_test_ll_redirect_hits.load(std::memory_order_acquire) == 1);
-    if (redirected) FreeLibrary(redirected);
+        const std::string ckey = "bace894187655ac376adec37a981821d";
+        const std::string cr =
+            R"(<LSX><Request recipient="EALS" id="1"><ChallengeResponse response="00" key=")" + ckey +
+            R"(" version="3"><ContentId>1026023</ContentId></ChallengeResponse></Request></LSX>)";
+        if (!send_nul(cr)) { closesocket(s); return false; }
 
-    // Also verify LoadLibraryW routes through kernelbase!LoadLibraryExW.
-    HMODULE redirected_w = LoadLibraryW(L"Z:\\__fc_nonexistent_dir__\\__fc_synthetic_2042LSX_test__.dll");
-    EXPECT_TRUE(redirected_w != nullptr);
-    EXPECT_TRUE(g_test_ll_redirect_hits.load(std::memory_order_acquire) == 2);
-    if (redirected_w) FreeLibrary(redirected_w);
+        std::string accepted;
+        if (!recv_nul(accepted) || accepted.find("<ChallengeAccepted") == std::string::npos) { closesocket(s); return false; }
+        const size_t rp = accepted.find("response=\"");
+        if (rp == std::string::npos) { closesocket(s); return false; }
+        const size_t re = accepted.find('"', rp + 10);
+        const std::string resp_hex = accepted.substr(rp + 10, re - (rp + 10));
 
-    EXPECT_TRUE(mgr.uninstall(ws2_id));
-    EXPECT_TRUE(mgr.uninstall(ll_id));
-    EXPECT_TRUE(std::memcmp(orig_ll_bytes, reinterpret_cast<const void*>(pLoadLibExW), sizeof(orig_ll_bytes)) == 0);
-    EXPECT_TRUE(std::memcmp(orig_ws2_bytes, reinterpret_cast<const void*>(pConnect), sizeof(orig_ws2_bytes)) == 0);
+        std::array<uint8_t, 16> skey{};
+        if (!derive_session_key_from_accepted_response(resp_hex, skey)) { closesocket(s); return false; }
+
+        // Encrypted GetProfile
+        std::string enc, raw, dec;
+        if (!encrypt_lsx_hex(skey, R"(<LSX><Request recipient="EbisuSDK" id="3"><GetProfile index="0" version="3"/></Request></LSX>)", enc)) { closesocket(s); return false; }
+        if (!send_nul(enc) || !recv_nul(raw) || !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
+        if (dec.find("Persona=\"" + expected_name + "\"") == std::string::npos ||
+            dec.find("PersonaId=\"" + std::to_string(expected_persona) + "\"") == std::string::npos) {
+            closesocket(s);
+            return false;
+        }
+
+        if (check_license) {
+            if (!encrypt_lsx_hex(skey, R"(<LSX><Request recipient="EbisuSDK" id="5"><RequestLicense UserId="1" RequestTicket="abc" TicketEngine="0" version="3"/></Request></LSX>)", enc)) { closesocket(s); return false; }
+            if (!send_nul(enc) || !recv_nul(raw) || !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
+            if (dec.find("License=\"TEST_MACHINE_GAME_TOKEN_XYZ_12345\"") == std::string::npos) {
+                closesocket(s);
+                return false;
+            }
+        }
+        closesocket(s);
+        return true;
+    };
+
+    EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL, true));
+    EXPECT_TRUE(run_client_handshake(srv_b.port(), "ClientBeta", 1201610002ULL, true));
+    EXPECT_TRUE(srv_a.stats().license_served && !srv_a.stats().license_missing);
+    EXPECT_TRUE(srv_b.stats().license_served && !srv_b.stats().license_missing);
+
+    srv_a.stop();
+    srv_b.stop();
+    std::error_code ec;
+    fs::remove(lic_path, ec);
+}
+
+void test_offline_bootstrap_registry_virtualizer() {
+    using namespace fc::bf1::lsx;
+
+    fc::core::InlineHookManager hooks;
+    OfflineBootstrap boot;
+    NativeLsxConfig cfg{};
+    cfg.player_name = "VirtRegTest";
+    cfg.persona_id = 1201619999ULL;
+    cfg.user_id = 1001006999999ULL;
+
+    std::string err;
+    EXPECT_TRUE(boot.start_stage0(hooks, cfg, "inst-unit-1", err));
+    EXPECT_TRUE(boot.is_active() && boot.lsx_port() != 0);
+
+    // Querying HKLM\SOFTWARE\Wow6432Node\Origin\ClientPath must be satisfied in-process
+    HKEY hk = nullptr;
+    EXPECT_TRUE(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\Origin", 0, KEY_READ, &hk) == ERROR_SUCCESS);
+    EXPECT_TRUE(hk != nullptr);
+    wchar_t val[260]{};
+    DWORD cb = sizeof(val);
+    DWORD type = 0;
+    EXPECT_TRUE(RegQueryValueExW(hk, L"ClientPath", nullptr, &type, reinterpret_cast<LPBYTE>(val), &cb) == ERROR_SUCCESS);
+    EXPECT_TRUE(type == REG_SZ && std::wstring(val) == L"C:\\Windows\\System32\\sdiagnhost.exe");
+    EXPECT_TRUE(RegCloseKey(hk) == ERROR_SUCCESS);
+
+    // Single-instance mutex scoping: creating the BF1 mutex must not collide with the unscoped name
+    HANDLE hUnscoped = CreateMutexW(nullptr, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex");
+    EXPECT_TRUE(hUnscoped != nullptr);
+    HANDLE hScopedVerify = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex_inst-unit-1");
+    EXPECT_TRUE(hScopedVerify != nullptr);
+    if (hScopedVerify) CloseHandle(hScopedVerify);
+    if (hUnscoped) CloseHandle(hUnscoped);
+
+    const auto tel = boot.telemetry();
+    EXPECT_TRUE(tel.stage0_ready_qpc > 0 && tel.first_reg_query_qpc >= tel.stage0_ready_qpc);
+
+    boot.shutdown(hooks);
+    EXPECT_TRUE(!boot.is_active());
+    EXPECT_TRUE(hooks.active_hook_count() == 0);
+}
+
+void test_json_unicode_unescape() {
+    // Regression: System.Text.Json default encoder escapes +, &, ', <, >, " as \u00XX
+    const std::string payload =
+        "{\"email\":\"pilot\\u002B1@example.com\",\"password\":\"a\\u002Bb\\u0026c\\u0027d\\u003Ce\\u003Ef\\u0022g\",\"tag\":\"\\u4E2D\\u6587\"}";
+    std::string email, pass, tag;
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "email", email));
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "password", pass));
+    EXPECT_TRUE(fc::json::extract_string_param(payload, "tag", tag));
+    EXPECT_TRUE(email == "pilot+1@example.com");
+    EXPECT_TRUE(pass == "a+b&c'd<e>f\"g");
+    EXPECT_TRUE(tag == "\xE4\xB8\xAD\xE6\x96\x87");
+}
+
+void test_ea_license_cbc_decrypt() {
+    // Encrypt a synthetic <GameToken> XML with AES-128-CBC (zero IV, zero-padded to 16B) and verify decryption
+    const std::string xml = "<License><GameToken>TOKEN_ABC_123456</GameToken></License>";
+    std::vector<uint8_t> plain(xml.begin(), xml.end());
+    while ((plain.size() % 16u) != 0u) plain.push_back(0u);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    EXPECT_TRUE(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0);
+    EXPECT_TRUE(BCryptSetProperty(
+        alg, BCRYPT_CHAINING_MODE,
+        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_CBC)),
+        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_CBC)), 0) == 0);
+    EXPECT_TRUE(BCryptGenerateSymmetricKey(
+        alg, &key, nullptr, 0,
+        const_cast<PUCHAR>(fc::bf1::lsx::kEaLicenseResponseKey.data()),
+        static_cast<ULONG>(fc::bf1::lsx::kEaLicenseResponseKey.size()), 0) == 0);
+    uint8_t iv[16]{};
+    std::vector<uint8_t> ct(plain.size());
+    ULONG out_len = 0;
+    EXPECT_TRUE(BCryptEncrypt(
+        key, plain.data(), static_cast<ULONG>(plain.size()), nullptr,
+        iv, sizeof(iv), ct.data(), static_cast<ULONG>(ct.size()), &out_len, 0) == 0);
+    BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    std::string decoded;
+    EXPECT_TRUE(fc::bf1::lsx::decrypt_ea_license_response(ct.data(), out_len, decoded));
+    EXPECT_TRUE(decoded == xml);
 }
 
 } // namespace
@@ -947,10 +1232,17 @@ int main() {
         {"world_composer_rules", test_world_composer_rules},
         {"asset_composer_rules", test_asset_composer_rules},
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
+        {"startup_headroom", test_startup_headroom},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
-        {"inline_hook_win32_loader_and_ws2_prologues", test_inline_hook_win32_loader_and_ws2_prologues}
+        {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},
+        {"mod_ipc_routing", test_mod_ipc_routing},
+        {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
+        {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
+        {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer},
+        {"json_unicode_unescape", test_json_unicode_unescape},
+        {"ea_license_cbc_decrypt", test_ea_license_cbc_decrypt}
     };
 
     for (const auto& c : cases) {

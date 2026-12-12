@@ -116,9 +116,85 @@ PipeServer::~PipeServer() {
     stop();
 }
 
+namespace {
+
+bool is_valid_ipc_token(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string build_mod_ipc_key(const std::string& mod_id, const std::string& method_name) {
+    std::string out = "mod:";
+    out.reserve(4 + mod_id.size() + 1 + method_name.size());
+    for (unsigned char c : mod_id) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    out.push_back('.');
+    out.append(method_name);
+    return out;
+}
+
+} // namespace
+
 void PipeServer::register_method(const std::string& name, MethodHandler handler) {
     std::lock_guard<std::mutex> lk(mu_);
     methods_[name] = std::move(handler);
+}
+
+bool PipeServer::register_mod_method(const std::string& mod_id,
+                                     const std::string& method_name,
+                                     MethodHandler handler) {
+    if (!handler || !is_valid_ipc_token(mod_id) || !is_valid_ipc_token(method_name)) {
+        return false;
+    }
+    const std::string full_key = build_mod_ipc_key(mod_id, method_name);
+    std::lock_guard<std::mutex> lk(mu_);
+    methods_[full_key] = std::move(handler);
+    fc::log::info("ipc", "registered mod IPC handler", {
+        {"mod", mod_id},
+        {"method", full_key}
+    });
+    return true;
+}
+
+bool PipeServer::unregister_mod_method(const std::string& mod_id, const std::string& method_name) {
+    if (!is_valid_ipc_token(mod_id) || !is_valid_ipc_token(method_name)) {
+        return false;
+    }
+    const std::string full_key = build_mod_ipc_key(mod_id, method_name);
+    std::lock_guard<std::mutex> lk(mu_);
+    return methods_.erase(full_key) > 0;
+}
+
+size_t PipeServer::unregister_all_mod_methods(const std::string& mod_id) {
+    if (!is_valid_ipc_token(mod_id)) {
+        return 0;
+    }
+    std::string prefix = "mod:";
+    for (unsigned char c : mod_id) {
+        prefix.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    prefix.push_back('.');
+
+    size_t removed = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = methods_.begin(); it != methods_.end();) {
+        if (it->first.size() > prefix.size() &&
+            it->first.compare(0, prefix.size(), prefix) == 0) {
+            it = methods_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 bool PipeServer::start(const std::wstring& pipe_name) {
@@ -130,7 +206,26 @@ bool PipeServer::start(const std::wstring& pipe_name) {
     if (!hStop) {
         return false;
     }
+    HANDLE hPipe = CreateNamedPipeW(
+        pipe_name_.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        64 * 1024,
+        64 * 1024,
+        0,
+        nullptr
+    );
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        fc::log::error("ipc", "CreateNamedPipeW failed", {
+            {"pipe", fc::pe::wide_to_utf8(pipe_name_)},
+            {"err", std::to_string(GetLastError())}
+        });
+        CloseHandle(hStop);
+        return false;
+    }
     stop_event_ = hStop;
+    initial_pipe_ = hPipe;
     running_.store(true, std::memory_order_release);
     worker_ = std::thread(&PipeServer::worker_loop, this);
 
@@ -159,28 +254,12 @@ void PipeServer::stop() {
 
 void PipeServer::worker_loop() {
     HANDLE hStop = static_cast<HANDLE>(stop_event_);
+    HANDLE hPipe = static_cast<HANDLE>(initial_pipe_);
+    initial_pipe_ = nullptr;
     HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!hIoEvent) {
-        running_.store(false, std::memory_order_release);
-        return;
-    }
-
-    HANDLE hPipe = CreateNamedPipeW(
-        pipe_name_.c_str(),
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-        PIPE_UNLIMITED_INSTANCES,
-        64 * 1024,
-        64 * 1024,
-        0,
-        nullptr
-    );
-
-    if (hPipe == INVALID_HANDLE_VALUE) {
-        fc::log::error("ipc", "CreateNamedPipeW failed", {
-            {"err", std::to_string(GetLastError())}
-        });
-        CloseHandle(hIoEvent);
+    if (!hIoEvent || !hPipe || hPipe == INVALID_HANDLE_VALUE) {
+        if (hPipe && hPipe != INVALID_HANDLE_VALUE) CloseHandle(hPipe);
+        if (hIoEvent) CloseHandle(hIoEvent);
         running_.store(false, std::memory_order_release);
         return;
     }
