@@ -162,8 +162,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ==================== Theme, Personalization & OOBE ====================
 
-    public const string DatapackDownloadUrl = "https://pan.baidu.com/s/1zVv6_HWg4WDA25k2Z7b87w?pwd=k9n7";
-    public const string DatapackExtractCode = "k9n7";
+    public const string DatapackDownloadUrl = "https://pan.quark.cn/s/42bee841e273";
+    public const string DatapackExtractCode = "暂无";
     public const string AuthorBilibiliUrl = "https://space.bilibili.com/519603070";
 
     public IReadOnlyList<AccentColorPreset> AccentPresets => ThemeService.Presets;
