@@ -271,5 +271,19 @@
         <views:OobeView Grid.RowSpan="2"
                         Grid.ColumnSpan="2"
                         Visibility="{Binding IsOobeVisible, Converter={StaticResource BoolToVis}}"/>
+        <Border Grid.RowSpan="2" Grid.ColumnSpan="2" Panel.ZIndex="1000"
+                Visibility="{Binding IsImportingDatapack, Converter={StaticResource BoolToVis}}"
+                Background="#80000000" Cursor="Wait">
+            <Border HorizontalAlignment="Center" VerticalAlignment="Center" Padding="28,24"
+                    Background="{DynamicResource SurfaceWindowBrush}" CornerRadius="12">
+                <StackPanel Width="340">
+                    <TextBlock Text="正在校验并导入离线数据包" FontSize="18" FontWeight="SemiBold"/>
+                    <TextBlock Margin="0,10,0,16" TextWrapping="Wrap"
+                               Text="需要核对 SHA-256 并检查文件完整性，请稍候。"/>
+                    <ProgressBar Height="5" IsIndeterminate="{Binding IsImportingDatapack}"
+                                 AutomationProperties.Name="正在校验并导入离线数据包"/>
+                </StackPanel>
+            </Border>
+        </Border>
     </Grid>
 </Window>

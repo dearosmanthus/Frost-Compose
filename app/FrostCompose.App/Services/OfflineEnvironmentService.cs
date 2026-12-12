@@ -355,7 +355,7 @@ public sealed class OfflineEnvironmentService
     public const string RequiredDatapackFormat = "fc-bf1-offline-datapack";
     public const string OfficialDatapackReleasePageUrl = "https://github.com/siilm/Frost-Compose";
     public const string OfficialDatapackCatalogUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/main/official_datapack_releases.json";
-    public const string OfficialDatapackCatalogFallbackUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/feat/fc-v0.2/official_datapack_releases.json";
+    public const string OfficialDatapackCatalogFallbackUrl = "https://gitee.com/siilm/frost-compose-release/raw/master/official_datapack_releases.json";
 
     public const string OfflineExeName = "BF1OFFLINE.exe";
     public const string DbdataName = "dbdata.dll";
@@ -451,7 +451,7 @@ public sealed class OfflineEnvironmentService
         _registry = registry ?? new WindowsOriginRegistryAccessor();
         _processChecker = processChecker ?? new WindowsGameProcessChecker();
         _remoteCatalogFetcher = remoteCatalogFetcher;
-        // Fetch remotely from GitHub by default, or whenever an explicit fetcher is injected;
+        // Fetch from GitHub, then Gitee by default, or whenever an explicit fetcher is injected;
         // preserve static custom test catalogs when no remote fetcher is supplied.
         _allowRemoteRefresh = remoteCatalogFetcher is not null || trustedCatalog is null;
         _trustedCatalog = trustedCatalog ?? DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(TrustedCatalogFilePath);
@@ -486,34 +486,47 @@ public sealed class OfflineEnvironmentService
         {
             try
             {
+                using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                request.CancelAfter(TimeSpan.FromSeconds(10));
                 string json = _remoteCatalogFetcher is not null
-                    ? await _remoteCatalogFetcher(url, ct)
-                    : await SharedHttpClient.GetStringAsync(url, ct);
-
-                if (DefaultTrustedDatapackCatalog.TryParseReleasesJson(json, out var releases))
+                    ? await _remoteCatalogFetcher(url, request.Token)
+                    : await SharedHttpClient.GetStringAsync(url, request.Token);
+                ct.ThrowIfCancellationRequested();
+                if (!DefaultTrustedDatapackCatalog.TryParseReleasesJson(json, out var releases))
                 {
-                    var updated = new DefaultTrustedDatapackCatalog(releases, CurrentCatalog.ReleasePageUrl);
+                    lastError = "仓库返回的发布记录格式无效或为空";
+                    continue;
+                }
+
+                var updated = new DefaultTrustedDatapackCatalog(releases, CurrentCatalog.ReleasePageUrl);
+                Directory.CreateDirectory(StateDir);
+                string temp = TrustedCatalogFilePath + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    File.WriteAllText(temp, json, new UTF8Encoding(false));
                     lock (_catalogLock)
                     {
+                        File.Move(temp, TrustedCatalogFilePath, overwrite: true);
                         _trustedCatalog = updated;
                     }
-                    Directory.CreateDirectory(StateDir);
-                    File.WriteAllText(TrustedCatalogFilePath, json, new UTF8Encoding(false));
-                    return new EnvOperationResult(true, $"已从仓库同步 {releases.Count} 条可信数据包记录");
                 }
-                lastError = "仓库返回的发布记录格式无效或为空";
+                finally { File.Delete(temp); }
+                string source = url == OfficialDatapackCatalogFallbackUrl ? "Gitee" :
+                    url == OfficialDatapackCatalogUrl ? "GitHub" : "自定义源";
+                return new EnvOperationResult(true, $"已从 {source} 同步 {releases.Count} 条可信数据包记录");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                throw;
+                lastError = "请求超时（10 秒）";
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 lastError = ex.Message;
             }
         }
 
-        return new EnvOperationResult(false, $"无法从 GitHub 获取可信发布记录：{lastError}");
+        return new EnvOperationResult(false, $"无法同步可信数据包发布记录：{lastError}");
     }
 
     public (string ExpectedExeSha256, string ExpectedDbdataSha256) GetExpectedInstalledHashes()
@@ -892,13 +905,13 @@ public sealed class OfflineEnvironmentService
         TrustedDatapackRelease? trusted = null;
         if (!DevMode)
         {
-            // 1. Verify whole-package SHA-256 against GitHub/cached trusted release catalog FIRST.
+            // 1. Verify whole-package SHA-256 against the synchronized release catalog FIRST.
             trusted = catalog.FindByArchiveSha256(archiveSha);
             if (trusted is null)
             {
                 return new EnvOperationResult(
                     false,
-                    $"整包 SHA-256（{archiveSha[..16]}...）未在可信发布记录中，请确保数据包来源可靠（或使用 --dev-mode）：{catalog.ReleasePageUrl}");
+                    $"整包 SHA-256（{archiveSha[..16]}...）未在可信发布记录中，请确保数据包来源可靠：{catalog.ReleasePageUrl}");
             }
 
             // 2. Verify framework version compatibility

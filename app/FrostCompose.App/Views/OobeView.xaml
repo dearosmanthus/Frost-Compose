@@ -398,7 +398,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="获取离线数据包" Style="{StaticResource SectionTitleText}"/>
+                                    <TextBlock Text="1. 获取离线数据包" Style="{StaticResource SectionTitleText}"/>
                                     <TextBlock Style="{StaticResource SecondaryText}" Margin="0,5,0,0" TextWrapping="Wrap">
                                         <Run Text="提取码："/>
                                         <Run Text="暂无" FontFamily="{StaticResource FontMono}" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
@@ -424,7 +424,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="导入本地数据包" Style="{StaticResource SectionTitleText}"/>
+                                    <TextBlock Text="2. 导入本地数据包" Style="{StaticResource SectionTitleText}"/>
                                     <TextBlock Text="{Binding DatapackStatusText}"
                                                Style="{StaticResource SecondaryText}"
                                                Margin="0,5,0,0"/>

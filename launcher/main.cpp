@@ -990,7 +990,24 @@ int cmd_launch(const LaunchOptions& opt) {
         append_offline_origin_env_defaults(env_ov);
     }
     if (!opt.player_name.empty())        env_ov.emplace_back(L"FC_LSX_PLAYER_NAME", opt.player_name);
-    if (!opt.persona_id.empty())         env_ov.emplace_back(L"FC_LSX_PERSONA_ID", opt.persona_id);
+    std::wstring persona = opt.persona_id;
+    if (is_bf1_offline) {
+        // Resolve once before process creation so LSX and every child consumer see the same identity.
+        if (persona.empty()) {
+            if (const auto* inherited = _wgetenv(L"FC_LSX_PERSONA_ID")) persona = inherited;
+        }
+        if (persona.empty() || persona.find_first_not_of(L'0') == std::wstring::npos) {
+            ULONG nonce = 0;
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+                CloseHandle(ready_ev);
+                std::cerr << "[ERROR] [stage=Stage0] Cannot generate offline persona_id\n";
+                return 1;
+            }
+            persona = std::to_wstring(1201610000ULL + nonce % 890000ULL);
+        }
+    }
+    if (!persona.empty()) env_ov.emplace_back(L"FC_LSX_PERSONA_ID", persona);
     if (!opt.user_id.empty())            env_ov.emplace_back(L"FC_LSX_USER_ID", opt.user_id);
     if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
     if (!opt.license_cache_path.empty()) env_ov.emplace_back(L"FC_LICENSE_CACHE_PATH", opt.license_cache_path);

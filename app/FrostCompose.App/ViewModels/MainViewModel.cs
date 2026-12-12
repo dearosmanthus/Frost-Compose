@@ -969,10 +969,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ==================== Public Operations (called from Views) ====================
 
+    private bool _isImportingDatapack;
+    public bool IsImportingDatapack
+    {
+        get => _isImportingDatapack;
+        private set => SetProperty(ref _isImportingDatapack, value);
+    }
+
     public async Task ImportDatapackFromPathAsync(string archivePath)
     {
-        if (string.IsNullOrWhiteSpace(archivePath)) return;
+        if (IsBusy || IsImportingDatapack || string.IsNullOrWhiteSpace(archivePath)) return;
         IsBusy = true;
+        IsImportingDatapack = true;
         try
         {
             AddLog("INFO", $"正在导入离线数据包：{Path.GetFileName(archivePath)}");
@@ -991,8 +999,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
             RefreshEnvironmentSnapshot(logErrors: false);
         }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            OobeDatapackFeedback = $"无法读取数据包：{ex.Message}";
+            AddLog("ERR", OobeDatapackFeedback);
+            SetFeedback(OobeDatapackFeedback, "error");
+        }
         finally
         {
+            IsImportingDatapack = false;
             IsBusy = false;
         }
     }

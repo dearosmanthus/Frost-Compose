@@ -12,6 +12,7 @@
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
 #include "core/inline_hook.hpp"
+#include "core/startup_headroom.hpp"
 #include "core/ipc_server.hpp"
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
@@ -140,6 +141,25 @@ void test_pattern_scanner() {
     uintptr_t target = 0;
     EXPECT_TRUE(fc::scan::resolve_rip_rel(instr_va, 3, 7, target));
     EXPECT_TRUE(target == instr_va + 7 + 0x10);
+}
+
+void test_startup_headroom() {
+    const auto anchor = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    void* held = nullptr;
+    MEMORY_BASIC_INFORMATION region{};
+    {
+        fc::core::StartupHeadroom headroom;
+        EXPECT_TRUE(!headroom.reserve(0));
+        EXPECT_TRUE(headroom.reserve(anchor));
+        EXPECT_TRUE(!headroom.reserve(anchor));
+        EXPECT_TRUE(VirtualQuery(headroom.base(), &region, sizeof(region)) != 0);
+        EXPECT_TRUE(region.State == MEM_RESERVE && region.AllocationProtect == PAGE_NOACCESS);
+        EXPECT_TRUE(headroom.release() && !headroom.base());
+        EXPECT_TRUE(headroom.release());
+        EXPECT_TRUE(headroom.reserve(anchor));
+        held = headroom.base();
+    }
+    EXPECT_TRUE(VirtualQuery(held, &region, sizeof(region)) != 0 && region.State == MEM_FREE);
 }
 
 void test_hook_hub() {
@@ -1212,6 +1232,7 @@ int main() {
         {"world_composer_rules", test_world_composer_rules},
         {"asset_composer_rules", test_asset_composer_rules},
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
+        {"startup_headroom", test_startup_headroom},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},

@@ -3,6 +3,7 @@
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
 #include "core/pattern_scanner.hpp"
+#include "core/startup_headroom.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -491,6 +492,11 @@ void RuntimeHost::initialize_worker() {
         }
     }
 
+    fc::core::StartupHeadroom mod_headroom;
+    if (is_bf1_offline && get_env_wstr(L"FC_STARTUP_HEADROOM") != L"0") {
+        const bool reserved = mod_headroom.reserve(fp_copy.image_base);
+        fc::log::info("runtime", "runtime mod address headroom", {{"reserved", reserved ? "true" : "false"}});
+    }
     stage0_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
     fc::log::info("runtime", "Stage 0 ready; signaling launcher barrier", {
         {"instance_id", instance_id_},
@@ -587,6 +593,10 @@ void RuntimeHost::initialize_worker() {
                 },
                 this);
             load_manifest_rules_if_present();
+            if (mod_headroom.base()) {
+                const bool released = mod_headroom.release();
+                fc::log::info("runtime", "runtime mod address headroom", {{"released", released ? "true" : "false"}});
+            }
             load_manifest_mods_for_stage("runtime");
             mods_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
             fc::log::info("runtime", "Stage 2 engine and mods ready", {

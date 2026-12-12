@@ -957,6 +957,51 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
     }
 });
 
+await RunTestAsync("OfflineEnvironmentService_GitHubTimeoutGiteeImport", async () =>
+{
+    string root = Path.Combine(Path.GetTempPath(), "fc_sources_" + Guid.NewGuid().ToString("N"));
+    string? previous = Environment.GetEnvironmentVariable("FC_DATAPACK_CATALOG_URL");
+    Directory.CreateDirectory(root);
+    try
+    {
+        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", null);
+        string? pack = Environment.GetEnvironmentVariable("FC_TEST_V2_PACK");
+        var calls = new List<string>();
+        using var client = new System.Net.Http.HttpClient();
+        var env = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
+            remoteCatalogFetcher: async (url, ct) =>
+            {
+                calls.Add(url);
+                if (calls.Count == 1)
+                {
+                    if (pack != null) await Task.Delay(TimeSpan.FromSeconds(15), ct);
+                    throw new TaskCanceledException("timeout");
+                }
+                if (pack != null) return await client.GetStringAsync(url, ct);
+                return System.Text.Json.JsonSerializer.Serialize(new[] { new TrustedDatapackRelease
+                {
+                    Id = "test", Version = "2.0.0", ArchiveSha256 = new string('a', 64),
+                    OfflineExeSha256 = new string('b', 64), OfflineDbdataSha256 = new string('c', 64)
+                }});
+            });
+        Assert(DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(env.TrustedCatalogFilePath).Count == 0, "No embedded catalog");
+        var result = pack == null ? await env.RefreshTrustedCatalogAsync() : await env.ImportDatapackAsync(pack);
+        Assert(result.Ok, result.Message);
+        Assert(calls.Count == 2 && new Uri(calls[0]).Host == "raw.githubusercontent.com" && new Uri(calls[1]).Host == "gitee.com", "Wrong source order");
+        Assert(DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(env.TrustedCatalogFilePath).Count > 0, "Catalog missing on disk");
+        if (pack != null) Assert(env.VerifyInstalledDatapackIntegrity().Ok, "Installed files failed validation");
+        var unavailable = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
+            remoteCatalogFetcher: (_, _) => throw new TaskCanceledException("timeout"));
+        Assert(!(await unavailable.RefreshTrustedCatalogAsync()).Ok, "Both timeouts must return failure");
+        Assert(File.Exists(env.TrustedCatalogFilePath), "Failed refresh deleted catalog");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", previous);
+        Directory.Delete(root, true);
+    }
+});
+
 await RunTestAsync("OfflineEnvironmentService_GitHubCatalogFetchAndOfflineFallback", async () =>
 {
     string tmpDir = Path.Combine(Path.GetTempPath(), "fc_catalog_test_" + Guid.NewGuid().ToString("N")[..8]);
