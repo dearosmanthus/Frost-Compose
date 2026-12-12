@@ -1043,18 +1043,36 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshEnvironmentSnapshot(logErrors: false);
     }
 
+    private bool _isImportingMod;
+    public bool IsImportingMod
+    {
+        get => _isImportingMod;
+        private set => SetProperty(ref _isImportingMod, value);
+    }
+
+    private string _modImportStatus = "";
+    public string ModImportStatus
+    {
+        get => _modImportStatus;
+        private set => SetProperty(ref _modImportStatus, value);
+    }
+
     public async Task InstallFcmodFilesAsync(IEnumerable<string> paths)
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
-        if (list.Count == 0) return;
+        if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
 
         IsBusy = true;
+        IsImportingMod = true;
         int installedCount = 0;
         var newlyInstalledIds = new List<string>();
         try
         {
-            foreach (string file in list)
+            for (int i = 0; i < list.Count; i++)
             {
+                string file = list[i];
+                ModImportStatus = $"正在安装模组（{i + 1}/{list.Count}）：{Path.GetFileName(file)}";
+                AddLog("INFO", ModImportStatus);
                 var (ok, modId, _, err) = await Task.Run(() => _modRegistry.InstallFcmodArchive(file));
                 if (ok)
                 {
@@ -1081,10 +1099,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 SetFeedback(installedCount == 1 ? $"已安装模组 {newlyInstalledIds[0]}" : $"已安装 {installedCount} 个模组", "success");
             }
 
-            RefreshModCatalogLocal();
+            ModImportStatus = "正在刷新模组列表";
+            await RefreshModCatalogInBackgroundAsync();
         }
         finally
         {
+            IsImportingMod = false;
             IsBusy = false;
         }
     }
@@ -1425,7 +1445,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private void RefreshModCatalogLocal()
     {
         var (allMods, resolution) = _modRegistry.DiscoverAllModsWithResolution(_runtimeLoadedMods, forceLaunch: false);
+        ApplyModCatalog(allMods, resolution);
+    }
 
+    // Discovery hashes every installed package, which blocks for a long time on slow disks.
+    private async Task RefreshModCatalogInBackgroundAsync()
+    {
+        var runtimeMods = _runtimeLoadedMods.ToList();
+        var (allMods, resolution) = await Task.Run(
+            () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false));
+        ApplyModCatalog(allMods, resolution);
+    }
+
+    private void ApplyModCatalog(List<ModPackageItem> allMods, ModResolutionResult resolution)
+    {
         Mods.Clear();
         foreach (var m in allMods.Where(x => x.IsManifestPackage))
         {
