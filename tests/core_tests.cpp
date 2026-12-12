@@ -1155,13 +1155,22 @@ void test_offline_bootstrap_registry_virtualizer() {
     EXPECT_TRUE(type == REG_SZ && std::wstring(val) == L"C:\\Windows\\System32\\sdiagnhost.exe");
     EXPECT_TRUE(RegCloseKey(hk) == ERROR_SUCCESS);
 
-    // Single-instance mutex scoping: creating the BF1 mutex must not collide with the unscoped name
-    HANDLE hUnscoped = CreateMutexW(nullptr, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex");
-    EXPECT_TRUE(hUnscoped != nullptr);
-    HANDLE hScopedVerify = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\{5C009BF0-B353-4fc3-A37D-CC14511238AC}_Instance_Mutex_inst-unit-1");
-    EXPECT_TRUE(hScopedVerify != nullptr);
-    if (hScopedVerify) CloseHandle(hScopedVerify);
-    if (hUnscoped) CloseHandle(hUnscoped);
+    // CreateMutexW need not delegate to CreateMutexExW on every Windows build.
+    const auto name = L"Local\\fc-test-" + std::to_wstring(GetCurrentProcessId()) + L"_Instance_Mutex";
+    const auto scoped = name + L"_inst-unit-1";
+    HANDLE created = CreateMutexExW(nullptr, name.c_str(), 0, MUTEX_ALL_ACCESS);
+    EXPECT_TRUE(created != nullptr);
+    HANDLE scopedVerify = OpenMutexW(SYNCHRONIZE, FALSE, scoped.c_str());
+    if (!scopedVerify) {
+        const DWORD error = GetLastError();
+        std::cerr << "OpenMutexW(scoped) error: " << error << '\n';
+    }
+    EXPECT_TRUE(scopedVerify != nullptr);
+    HANDLE unscoped = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
+    EXPECT_TRUE(unscoped == nullptr && GetLastError() == ERROR_FILE_NOT_FOUND);
+    if (unscoped) CloseHandle(unscoped);
+    if (scopedVerify) CloseHandle(scopedVerify);
+    CloseHandle(created);
 
     const auto tel = boot.telemetry();
     EXPECT_TRUE(tel.stage0_ready_qpc > 0 && tel.first_reg_query_qpc >= tel.stage0_ready_qpc);
